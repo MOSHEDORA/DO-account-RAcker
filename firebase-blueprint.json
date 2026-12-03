@@ -1,0 +1,245 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and UI preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "preferredLang": { "type": "string", "enum": ["en", "hi", "es", "ta", "ar"], "maxLength": 10 },
+        "activeStoreId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "preferredLang", "createdAt", "updatedAt"]
+    },
+    "UserMembership": {
+      "title": "UserMembership",
+      "description": "Index of stores a user belongs to.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "businessType": { "type": "string", "enum": ["vegetable_market", "medical_shop", "hardware_store", "clothing_boutique"], "maxLength": 32 },
+        "role": { "type": "string", "enum": ["owner", "manager", "cashier", "accountant"], "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "storeName", "businessType", "role", "createdAt"]
+    },
+    "StoreProfile": {
+      "title": "StoreProfile",
+      "description": "Tailored retail store configuration and widget preferences.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "businessType": { "type": "string", "enum": ["vegetable_market", "medical_shop", "hardware_store", "clothing_boutique"], "maxLength": 32 },
+        "gstin": { "type": "string", "maxLength": 15 },
+        "stateCode": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "currency": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "address": { "type": "string", "maxLength": 240 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "defaultTaxInclusive": { "type": "boolean" },
+        "widgetConfig": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "ownerId", "name", "businessType", "gstin", "stateCode", "currency", "address", "phone", "defaultTaxInclusive", "widgetConfig", "createdAt", "updatedAt"]
+    },
+    "StoreMember": {
+      "title": "StoreMember",
+      "description": "Role-based access control member entry with granular per-user feature permissions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["owner", "manager", "cashier", "accountant"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["active", "revoked"], "maxLength": 16 },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "permissions": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "addedBy", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory SKU item with vertical-specific attributes.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "purchasePrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "mrp": { "type": "number" },
+        "gstRate": { "type": "number" },
+        "hsnCode": { "type": "string", "maxLength": 16 },
+        "stockQty": { "type": "number" },
+        "minStockLevel": { "type": "number" },
+        "batchNo": { "type": "string", "maxLength": 48 },
+        "expiryDate": { "type": "string", "maxLength": 24 },
+        "brandOrSalt": { "type": "string", "maxLength": 120 },
+        "variantSpec": { "type": "string", "maxLength": 120 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "sku", "barcode", "name", "category", "unit", "purchasePrice", "sellingPrice", "mrp", "gstRate", "hsnCode", "stockQty", "minStockLevel", "batchNo", "expiryDate", "brandOrSalt", "variantSpec", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer or supplier ledger account in master list.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "email": { "type": "string", "maxLength": 160 },
+        "gstin": { "type": "string", "maxLength": 15 },
+        "ledgerType": { "type": "string", "enum": ["customer", "supplier", "both"], "maxLength": 16 },
+        "creditLimit": { "type": "number" },
+        "outstandingBalance": { "type": "number" },
+        "address": { "type": "string", "maxLength": 240 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "name", "phone", "email", "gstin", "ledgerType", "creditLimit", "outstandingBalance", "address", "notes", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "GST-compliant sales, purchase, or credit note voucher.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "voucherType": { "type": "string", "enum": ["sales", "purchase", "credit_note"], "maxLength": 20 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "customerGstin": { "type": "string", "maxLength": 15 },
+        "supplyType": { "type": "string", "enum": ["intra_state", "inter_state"], "maxLength": 20 },
+        "paymentMode": { "type": "string", "enum": ["cash", "upi", "card", "credit"], "maxLength": 16 },
+        "paymentStatus": { "type": "string", "enum": ["paid", "partial", "unpaid"], "maxLength": 16 },
+        "subtotal": { "type": "number" },
+        "cgstTotal": { "type": "number" },
+        "sgstTotal": { "type": "number" },
+        "igstTotal": { "type": "number" },
+        "discountTotal": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "items": { "type": "array" },
+        "prescriptionRef": { "type": "string", "maxLength": 120 },
+        "alterationNotes": { "type": "string", "maxLength": 240 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "invoiceNo", "voucherType", "customerId", "customerName", "customerGstin", "supplyType", "paymentMode", "paymentStatus", "subtotal", "cgstTotal", "sgstTotal", "igstTotal", "discountTotal", "grandTotal", "items", "prescriptionRef", "alterationNotes", "createdBy", "createdAt", "updatedAt"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Cashbook receipt, payment, expense, or wastage accounting entry.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "voucherNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "entryType": { "type": "string", "enum": ["receipt", "payment", "expense", "journal", "wastage"], "maxLength": 20 },
+        "accountHead": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "partyId": { "type": "string", "maxLength": 128 },
+        "partyName": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "paymentMode": { "type": "string", "enum": ["cash", "upi", "bank", "credit"], "maxLength": 16 },
+        "narration": { "type": "string", "maxLength": 240 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "voucherNo", "entryType", "accountHead", "partyId", "partyName", "amount", "paymentMode", "narration", "createdBy", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable historical activity audit trail entry.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "actorRole": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "actorUid", "actorName", "actorRole", "action", "entityType", "entityId", "summary", "createdAt"]
+    },
+    "IntegrationConfig": {
+      "title": "IntegrationConfig",
+      "description": "Third-party API and webhook integration connector.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "provider": { "type": "string", "enum": ["webhook", "tally_bridge", "whatsapp_alert", "gst_portal", "erp_sync"], "maxLength": 24 },
+        "endpointUrl": { "type": "string", "maxLength": 240 },
+        "eventTrigger": { "type": "string", "enum": ["invoice_created", "low_stock", "gstr_exported", "all"], "maxLength": 24 },
+        "enabled": { "type": "boolean" },
+        "lastTriggeredAt": { "type": "string", "maxLength": 40 },
+        "lastStatus": { "type": "string", "maxLength": 80 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "name", "provider", "endpointUrl", "eventTrigger", "enabled", "lastTriggeredAt", "lastStatus", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile."
+    },
+    "/users/{userId}/memberships/{storeId}": {
+      "schema": { "$ref": "#/entities/UserMembership" },
+      "description": "User's store membership index."
+    },
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/StoreProfile" },
+      "description": "Business store configuration and layout preferences."
+    },
+    "/stores/{storeId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/StoreMember" },
+      "description": "Store RBAC membership records."
+    },
+    "/stores/{storeId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Store inventory items."
+    },
+    "/stores/{storeId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer and supplier master ledger."
+    },
+    "/stores/{storeId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "GST invoices and billing vouchers."
+    },
+    "/stores/{storeId}/ledgerEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Accounting daybook and payment vouchers."
+    },
+    "/stores/{storeId}/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable activity audit log."
+    },
+    "/stores/{storeId}/integrations/{integrationId}": {
+      "schema": { "$ref": "#/entities/IntegrationConfig" },
+      "description": "Third-party API and webhook connectors."
+    }
+  }
+}

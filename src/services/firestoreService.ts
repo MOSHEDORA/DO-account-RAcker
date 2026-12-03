@@ -1,0 +1,1282 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { getDefaultPermissions } from '../config/permissions';
+import { VERTICAL_CONFIGS } from '../config/verticals';
+import type {
+  BusinessType,
+  Customer,
+  IntegrationConfig,
+  Invoice,
+  LanguageCode,
+  LedgerEntry,
+  MemberPermissions,
+  Product,
+  StoreMember,
+  StoreProfile,
+  UserRole,
+  WidgetId,
+} from '../types';
+
+function makeSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+function clampStr(value: string | undefined | null, maxLen: number): string {
+  return String(value ?? '').trim().slice(0, maxLen);
+}
+
+function clampNum(value: number | undefined | null, min = 0): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, n);
+}
+
+export async function ensureUserProfile(preferredLang: LanguageCode = 'en'): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const ref = doc(db, 'users', user.uid);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid: user.uid,
+        displayName: clampStr(user.displayName || user.email?.split('@')[0] || 'Store User', 100),
+        email: clampStr(user.email || 'user@example.com', 160),
+        preferredLang,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
+  }
+}
+
+export async function updateUserPreferences(data: {
+  preferredLang?: LanguageCode;
+  activeStoreId?: string;
+  displayName?: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const path = `users/${user.uid}`;
+  try {
+    const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (data.preferredLang) payload.preferredLang = data.preferredLang;
+    if (data.activeStoreId) payload.activeStoreId = clampStr(data.activeStoreId, 128);
+    if (data.displayName) payload.displayName = clampStr(data.displayName, 100);
+    await updateDoc(doc(db, 'users', user.uid), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function createStoreProfile(params: {
+  name: string;
+  businessType: BusinessType;
+  gstin: string;
+  stateCode: string;
+  currency: string;
+  address: string;
+  phone: string;
+  defaultTaxInclusive: boolean;
+  seedStarterData: boolean;
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const storeId = makeSafeId('store');
+  const vertical = VERTICAL_CONFIGS[params.businessType];
+  const cleanName = clampStr(params.name, 100) || 'My Retail Store';
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'stores', storeId), {
+      storeId,
+      ownerId: user.uid,
+      name: cleanName,
+      businessType: params.businessType,
+      gstin: clampStr(params.gstin.toUpperCase(), 15),
+      stateCode: clampStr(params.stateCode || '27-MH', 20),
+      currency: clampStr(params.currency || 'INR', 8),
+      address: clampStr(params.address, 240),
+      phone: clampStr(params.phone, 24),
+      defaultTaxInclusive: Boolean(params.defaultTaxInclusive),
+      widgetConfig: vertical.defaultWidgets,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'stores', storeId, 'members', user.uid), {
+      uid: user.uid,
+      email: clampStr(user.email || '', 160),
+      displayName: clampStr(user.displayName || 'Store Owner', 100),
+      role: 'owner',
+      status: 'active',
+      addedBy: user.uid,
+      permissions: getDefaultPermissions('owner'),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'users', user.uid, 'memberships', storeId), {
+      storeId,
+      storeName: cleanName,
+      businessType: params.businessType,
+      role: 'owner',
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    await updateUserPreferences({ activeStoreId: storeId });
+
+    // Second batch after membership exists for subcollection Master Gate
+    const seedBatch = writeBatch(db);
+    if (params.seedStarterData) {
+      for (const p of vertical.sampleProducts) {
+        const pid = makeSafeId('prod');
+        seedBatch.set(doc(db, 'stores', storeId, 'products', pid), {
+          storeId,
+          sku: clampStr(p.sku, 48),
+          barcode: clampStr(p.barcode, 64),
+          name: clampStr(p.name, 140),
+          category: clampStr(p.category, 64),
+          unit: clampStr(p.unit, 20),
+          purchasePrice: clampNum(p.purchasePrice),
+          sellingPrice: clampNum(p.sellingPrice),
+          mrp: clampNum(p.mrp),
+          gstRate: clampNum(p.gstRate),
+          hsnCode: clampStr(p.hsnCode, 16),
+          stockQty: clampNum(p.stockQty),
+          minStockLevel: clampNum(p.minStockLevel),
+          batchNo: clampStr(p.batchNo, 48),
+          expiryDate: clampStr(p.expiryDate, 24),
+          brandOrSalt: clampStr(p.brandOrSalt, 120),
+          variantSpec: clampStr(p.variantSpec, 120),
+          updatedBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      for (const c of vertical.sampleCustomers) {
+        const cid = makeSafeId('cust');
+        seedBatch.set(doc(db, 'stores', storeId, 'customers', cid), {
+          storeId,
+          name: clampStr(c.name, 120),
+          phone: clampStr(c.phone, 24),
+          email: clampStr(c.email, 160),
+          gstin: clampStr(c.gstin, 15),
+          ledgerType: c.ledgerType,
+          creditLimit: clampNum(c.creditLimit),
+          outstandingBalance: Number(c.outstandingBalance) || 0,
+          address: clampStr(c.address, 240),
+          notes: clampStr(c.notes, 300),
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const logId = makeSafeId('log');
+    seedBatch.set(doc(db, 'stores', storeId, 'auditLogs', logId), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || 'Store Owner', 100),
+      actorRole: 'owner',
+      action: 'STORE_CREATED',
+      entityType: 'store',
+      entityId: storeId,
+      summary: clampStr(`Created ${vertical.shortLabel} store "${cleanName}"`, 300),
+      createdAt: serverTimestamp(),
+    });
+
+    await seedBatch.commit();
+    return storeId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);
+  }
+}
+
+export async function joinExistingStore(storeIdInput: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+  const storeId = clampStr(storeIdInput, 128);
+  if (!/^[a-zA-Z0-9_-]+$/.test(storeId)) {
+    throw new Error('Invalid Store ID format');
+  }
+
+  try {
+    const memberSnap = await getDoc(doc(db, 'stores', storeId, 'members', user.uid));
+    if (!memberSnap.exists()) {
+      throw new Error('Your UID has not been granted access to this Store ID yet. Ask the store owner to add your UID in Team & Access Control.');
+    }
+    const memberData = memberSnap.data() as StoreMember;
+    if (memberData.status !== 'active') {
+      throw new Error('Your access to this store is currently revoked.');
+    }
+
+    const storeSnap = await getDoc(doc(db, 'stores', storeId));
+    if (!storeSnap.exists()) {
+      throw new Error('Store not found.');
+    }
+    const storeData = storeSnap.data() as StoreProfile;
+
+    await setDoc(doc(db, 'users', user.uid, 'memberships', storeId), {
+      storeId,
+      storeName: clampStr(storeData.name, 100),
+      businessType: storeData.businessType,
+      role: memberData.role,
+      createdAt: serverTimestamp(),
+    });
+    await updateUserPreferences({ activeStoreId: storeId });
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.GET, `stores/${storeId}/members/${user.uid}`);
+  }
+}
+
+export async function updateStoreSettings(
+  storeId: string,
+  updates: Partial<Pick<StoreProfile, 'name' | 'gstin' | 'stateCode' | 'currency' | 'address' | 'phone' | 'defaultTaxInclusive' | 'widgetConfig'>>,
+  actorRole: UserRole
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    const batch = writeBatch(db);
+    const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.name !== undefined) payload.name = clampStr(updates.name, 100);
+    if (updates.gstin !== undefined) payload.gstin = clampStr(updates.gstin.toUpperCase(), 15);
+    if (updates.stateCode !== undefined) payload.stateCode = clampStr(updates.stateCode, 20);
+    if (updates.currency !== undefined) payload.currency = clampStr(updates.currency, 8);
+    if (updates.address !== undefined) payload.address = clampStr(updates.address, 240);
+    if (updates.phone !== undefined) payload.phone = clampStr(updates.phone, 24);
+    if (updates.defaultTaxInclusive !== undefined) payload.defaultTaxInclusive = Boolean(updates.defaultTaxInclusive);
+    if (updates.widgetConfig !== undefined) payload.widgetConfig = updates.widgetConfig.slice(0, 12);
+
+    batch.update(doc(db, 'stores', storeId), payload);
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'STORE_SETTINGS_UPDATED',
+      entityType: 'store',
+      entityId: storeId,
+      summary: clampStr(`Updated store profile or dashboard widgets`, 300),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}`);
+  }
+}
+
+export async function saveProduct(
+  storeId: string,
+  product: Omit<Product, 'id' | 'storeId' | 'updatedBy' | 'createdAt' | 'updatedAt'>,
+  actorRole: UserRole,
+  existingId?: string
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+  const productId = existingId || makeSafeId('prod');
+  const path = `stores/${storeId}/products/${productId}`;
+
+  try {
+    const batch = writeBatch(db);
+    const baseData = {
+      storeId,
+      sku: clampStr(product.sku || productId.slice(-6).toUpperCase(), 48),
+      barcode: clampStr(product.barcode, 64),
+      name: clampStr(product.name, 140),
+      category: clampStr(product.category || 'General', 64),
+      unit: clampStr(product.unit || 'pcs', 20),
+      purchasePrice: clampNum(product.purchasePrice),
+      sellingPrice: clampNum(product.sellingPrice),
+      mrp: clampNum(product.mrp),
+      gstRate: Math.min(28, clampNum(product.gstRate)),
+      hsnCode: clampStr(product.hsnCode, 16),
+      stockQty: clampNum(product.stockQty),
+      minStockLevel: clampNum(product.minStockLevel),
+      batchNo: clampStr(product.batchNo, 48),
+      expiryDate: clampStr(product.expiryDate, 24),
+      brandOrSalt: clampStr(product.brandOrSalt, 120),
+      variantSpec: clampStr(product.variantSpec, 120),
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingId) {
+      batch.update(doc(db, 'stores', storeId, 'products', productId), baseData);
+    } else {
+      batch.set(doc(db, 'stores', storeId, 'products', productId), {
+        ...baseData,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: existingId ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED',
+      entityType: 'product',
+      entityId: productId,
+      summary: clampStr(`${existingId ? 'Updated' : 'Added'} SKU "${baseData.name}" (Qty: ${baseData.stockQty} ${baseData.unit})`, 300),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return productId;
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function adjustProductStockAtomic(params: {
+  storeId: string;
+  product: Product;
+  adjustmentType: 'add' | 'subtract' | 'set';
+  qtyInput: number;
+  reason: string;
+  notes: string;
+  recordWastageLedger: boolean;
+  actorRole: UserRole;
+}): Promise<number> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const { storeId, product, adjustmentType, qtyInput, reason, notes, recordWastageLedger, actorRole } = params;
+  const cleanQty = clampNum(qtyInput);
+  let nextQty = product.stockQty;
+  if (adjustmentType === 'add') {
+    nextQty = Math.max(0, Number((product.stockQty + cleanQty).toFixed(3)));
+  } else if (adjustmentType === 'subtract') {
+    nextQty = Math.max(0, Number((product.stockQty - cleanQty).toFixed(3)));
+  } else {
+    nextQty = Math.max(0, Number(cleanQty.toFixed(3)));
+  }
+
+  const delta = Number((nextQty - product.stockQty).toFixed(3));
+  const cleanReason = clampStr(reason || 'Stock Audit Adjustment', 80);
+  const cleanNotes = clampStr(notes, 160);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'stores', storeId, 'products', product.id), {
+      stockQty: nextQty,
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (recordWastageLedger && delta !== 0 && product.purchasePrice > 0) {
+      const entryId = makeSafeId('led');
+      const isReduction = delta < 0;
+      const lossOrGain = Number((Math.abs(delta) * product.purchasePrice).toFixed(2));
+      batch.set(doc(db, 'stores', storeId, 'ledgerEntries', entryId), {
+        storeId,
+        voucherNo: `ADJ-${Date.now().toString().slice(-6)}`,
+        entryType: isReduction ? 'wastage' : 'journal',
+        accountHead: 'Inventory Adjustment',
+        partyId: product.id,
+        partyName: clampStr(product.name, 120),
+        amount: lossOrGain,
+        paymentMode: 'credit',
+        narration: clampStr(
+          `Stock ${isReduction ? 'reduction' : 'addition'} (${delta >= 0 ? '+' : ''}${delta} ${product.unit}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}`,
+          240
+        ),
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'STOCK_ADJUSTED',
+      entityType: 'product',
+      entityId: product.id,
+      summary: clampStr(
+        `Adjusted "${product.name}" (${product.sku}): ${product.stockQty} -> ${nextQty} ${product.unit} (${delta >= 0 ? '+' : ''}${delta}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return nextQty;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/products/${product.id}`);
+  }
+}
+
+export async function removeProduct(storeId: string, product: Product, actorRole: UserRole): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    await deleteDoc(doc(db, 'stores', storeId, 'products', product.id));
+    await setDoc(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'PRODUCT_DELETED',
+      entityType: 'product',
+      entityId: product.id,
+      summary: clampStr(`Deleted product "${product.name}" (${product.sku})`, 300),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/products/${product.id}`);
+  }
+}
+
+export async function saveCustomer(
+  storeId: string,
+  customer: Omit<Customer, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'>,
+  actorRole: UserRole,
+  existingId?: string
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+  const customerId = existingId || makeSafeId('cust');
+
+  try {
+    const batch = writeBatch(db);
+    const data = {
+      storeId,
+      name: clampStr(customer.name, 120),
+      phone: clampStr(customer.phone, 24),
+      email: clampStr(customer.email, 160),
+      gstin: clampStr(customer.gstin.toUpperCase(), 15),
+      ledgerType: customer.ledgerType,
+      creditLimit: clampNum(customer.creditLimit),
+      outstandingBalance: Number(customer.outstandingBalance) || 0,
+      address: clampStr(customer.address, 240),
+      notes: clampStr(customer.notes, 300),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingId) {
+      batch.update(doc(db, 'stores', storeId, 'customers', customerId), data);
+    } else {
+      batch.set(doc(db, 'stores', storeId, 'customers', customerId), {
+        ...data,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: existingId ? 'CUSTOMER_UPDATED' : 'CUSTOMER_CREATED',
+      entityType: 'customer',
+      entityId: customerId,
+      summary: clampStr(`${existingId ? 'Updated' : 'Created'} ${data.ledgerType} ledger "${data.name}"`, 300),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return customerId;
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/customers/${customerId}`);
+  }
+}
+
+export async function removeCustomer(storeId: string, customer: Customer, actorRole: UserRole): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    await deleteDoc(doc(db, 'stores', storeId, 'customers', customer.id));
+    await setDoc(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'CUSTOMER_DELETED',
+      entityType: 'customer',
+      entityId: customer.id,
+      summary: clampStr(`Removed party ledger "${customer.name}"`, 300),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/customers/${customer.id}`);
+  }
+}
+
+export async function createInvoiceAtomic(params: {
+  storeId: string;
+  invoice: Omit<Invoice, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'>;
+  catalogProducts: Product[];
+  selectedCustomer: Customer | null;
+  actorRole: UserRole;
+  integrations: IntegrationConfig[];
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const { storeId, invoice, catalogProducts, selectedCustomer, actorRole, integrations } = params;
+  const invoiceId = makeSafeId('inv');
+
+  try {
+    const batch = writeBatch(db);
+    const itemsSliced = invoice.items.slice(0, 50);
+
+    batch.set(doc(db, 'stores', storeId, 'invoices', invoiceId), {
+      storeId,
+      invoiceNo: clampStr(invoice.invoiceNo, 48),
+      voucherType: invoice.voucherType,
+      customerId: clampStr(invoice.customerId, 128),
+      customerName: clampStr(invoice.customerName, 120),
+      customerGstin: clampStr(invoice.customerGstin.toUpperCase(), 15),
+      supplyType: invoice.supplyType,
+      paymentMode: invoice.paymentMode,
+      paymentStatus: invoice.paymentStatus,
+      subtotal: clampNum(invoice.subtotal),
+      cgstTotal: clampNum(invoice.cgstTotal),
+      sgstTotal: clampNum(invoice.sgstTotal),
+      igstTotal: clampNum(invoice.igstTotal),
+      discountTotal: clampNum(invoice.discountTotal),
+      grandTotal: clampNum(invoice.grandTotal),
+      items: itemsSliced,
+      prescriptionRef: clampStr(invoice.prescriptionRef, 120),
+      alterationNotes: clampStr(invoice.alterationNotes, 240),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const lowStockAlerts: Array<{ sku: string; name: string; stockQty: number }> = [];
+    for (const item of itemsSliced) {
+      const prod = catalogProducts.find((p) => p.id === item.productId);
+      if (prod) {
+        const delta = invoice.voucherType === 'purchase' || invoice.voucherType === 'credit_note' ? item.qty : -item.qty;
+        const nextQty = Math.max(0, Number((prod.stockQty + delta).toFixed(3)));
+        batch.update(doc(db, 'stores', storeId, 'products', prod.id), {
+          stockQty: nextQty,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+        if (nextQty <= prod.minStockLevel) {
+          lowStockAlerts.push({ sku: prod.sku, name: prod.name, stockQty: nextQty });
+        }
+      }
+    }
+
+    if (selectedCustomer && invoice.paymentStatus !== 'paid') {
+      const balanceDelta = invoice.voucherType === 'purchase' ? -invoice.grandTotal : invoice.grandTotal;
+      batch.update(doc(db, 'stores', storeId, 'customers', selectedCustomer.id), {
+        outstandingBalance: Number((selectedCustomer.outstandingBalance + balanceDelta).toFixed(2)),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (invoice.paymentStatus === 'paid') {
+      const entryId = makeSafeId('led');
+      batch.set(doc(db, 'stores', storeId, 'ledgerEntries', entryId), {
+        storeId,
+        voucherNo: clampStr(invoice.invoiceNo, 48),
+        entryType: invoice.voucherType === 'purchase' ? 'payment' : 'receipt',
+        accountHead: invoice.voucherType === 'purchase' ? 'Purchase Account' : 'Sales Account',
+        partyId: clampStr(invoice.customerId, 128),
+        partyName: clampStr(invoice.customerName, 120),
+        amount: clampNum(invoice.grandTotal),
+        paymentMode: invoice.paymentMode === 'card' ? 'bank' : invoice.paymentMode,
+        narration: clampStr(`${invoice.voucherType.toUpperCase()} settlement ${invoice.invoiceNo}`, 240),
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'INVOICE_CREATED',
+      entityType: 'invoice',
+      entityId: invoiceId,
+      summary: clampStr(`${invoice.voucherType.toUpperCase()} ${invoice.invoiceNo} for ${invoice.customerName} (${invoice.grandTotal.toFixed(2)})`, 300),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    // Fire matching third-party webhooks asynchronously (non-blocking)
+    if (navigator.onLine && integrations.length > 0) {
+      const activeHooks = integrations.filter(
+        (i) =>
+          i.enabled &&
+          i.endpointUrl &&
+          (i.eventTrigger === 'all' ||
+            i.eventTrigger === 'invoice_created' ||
+            (i.eventTrigger === 'low_stock' && lowStockAlerts.length > 0))
+      );
+      if (activeHooks.length > 0) {
+        const token = await user.getIdToken();
+        for (const hook of activeHooks) {
+          void fetch('/api/integrations/dispatch', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              endpointUrl: hook.endpointUrl,
+              eventType: lowStockAlerts.length > 0 && hook.eventTrigger === 'low_stock' ? 'low_stock' : 'invoice_created',
+              storeId,
+              payload: {
+                invoiceNo: invoice.invoiceNo,
+                grandTotal: invoice.grandTotal,
+                lowStockAlerts,
+              },
+            }),
+          }).catch(() => undefined);
+        }
+      }
+    }
+
+    return invoiceId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/invoices/${invoiceId}`);
+  }
+}
+
+export async function updateInvoiceAtomic(params: {
+  storeId: string;
+  oldInvoice: Invoice;
+  updatedInvoice: Omit<Invoice, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'>;
+  catalogProducts: Product[];
+  customers: Customer[];
+  ledgerEntries: LedgerEntry[];
+  actorRole: UserRole;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const { storeId, oldInvoice, updatedInvoice, catalogProducts, customers, ledgerEntries, actorRole } = params;
+  const itemsSliced = updatedInvoice.items.slice(0, 50);
+  if (itemsSliced.length === 0) {
+    throw new Error('Invoice must contain at least one line item');
+  }
+
+  try {
+    const batch = writeBatch(db);
+
+    batch.update(doc(db, 'stores', storeId, 'invoices', oldInvoice.id), {
+      invoiceNo: clampStr(updatedInvoice.invoiceNo, 48),
+      voucherType: updatedInvoice.voucherType,
+      customerId: clampStr(updatedInvoice.customerId, 128),
+      customerName: clampStr(updatedInvoice.customerName, 120),
+      customerGstin: clampStr(updatedInvoice.customerGstin.toUpperCase(), 15),
+      supplyType: updatedInvoice.supplyType,
+      paymentMode: updatedInvoice.paymentMode,
+      paymentStatus: updatedInvoice.paymentStatus,
+      subtotal: clampNum(updatedInvoice.subtotal),
+      cgstTotal: clampNum(updatedInvoice.cgstTotal),
+      sgstTotal: clampNum(updatedInvoice.sgstTotal),
+      igstTotal: clampNum(updatedInvoice.igstTotal),
+      discountTotal: clampNum(updatedInvoice.discountTotal),
+      grandTotal: clampNum(updatedInvoice.grandTotal),
+      items: itemsSliced,
+      prescriptionRef: clampStr(updatedInvoice.prescriptionRef, 120),
+      alterationNotes: clampStr(updatedInvoice.alterationNotes, 240),
+      updatedAt: serverTimestamp(),
+    });
+
+    // Net stock adjustments (new effect - old effect)
+    const oldStockMap = new Map<string, number>();
+    const newStockMap = new Map<string, number>();
+    const oldSign = oldInvoice.voucherType === 'purchase' || oldInvoice.voucherType === 'credit_note' ? 1 : -1;
+    const newSign = updatedInvoice.voucherType === 'purchase' || updatedInvoice.voucherType === 'credit_note' ? 1 : -1;
+
+    for (const it of oldInvoice.items) {
+      oldStockMap.set(it.productId, (oldStockMap.get(it.productId) ?? 0) + it.qty * oldSign);
+    }
+    for (const it of itemsSliced) {
+      newStockMap.set(it.productId, (newStockMap.get(it.productId) ?? 0) + it.qty * newSign);
+    }
+
+    const touchedProductIds = new Set<string>([...oldStockMap.keys(), ...newStockMap.keys()]);
+    for (const pid of touchedProductIds) {
+      const prod = catalogProducts.find((p) => p.id === pid);
+      if (!prod) continue;
+      const netDelta = (newStockMap.get(pid) ?? 0) - (oldStockMap.get(pid) ?? 0);
+      if (Math.abs(netDelta) > 0.0001) {
+        const nextQty = Math.max(0, Number((prod.stockQty + netDelta).toFixed(3)));
+        batch.update(doc(db, 'stores', storeId, 'products', prod.id), {
+          stockQty: nextQty,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Net customer/supplier outstanding balance adjustments
+    const oldCust = customers.find((c) => c.id === oldInvoice.customerId) ?? null;
+    const newCust = customers.find((c) => c.id === updatedInvoice.customerId) ?? null;
+    const oldUnpaidDelta =
+      oldInvoice.paymentStatus !== 'paid' && oldCust
+        ? oldInvoice.voucherType === 'purchase'
+          ? -oldInvoice.grandTotal
+          : oldInvoice.grandTotal
+        : 0;
+    const newUnpaidDelta =
+      updatedInvoice.paymentStatus !== 'paid' && newCust
+        ? updatedInvoice.voucherType === 'purchase'
+          ? -updatedInvoice.grandTotal
+          : updatedInvoice.grandTotal
+        : 0;
+
+    if (oldCust && newCust && oldCust.id === newCust.id) {
+      const diff = Number((newUnpaidDelta - oldUnpaidDelta).toFixed(2));
+      if (Math.abs(diff) > 0.001) {
+        batch.update(doc(db, 'stores', storeId, 'customers', oldCust.id), {
+          outstandingBalance: Number((oldCust.outstandingBalance + diff).toFixed(2)),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else {
+      if (oldCust && Math.abs(oldUnpaidDelta) > 0.001) {
+        batch.update(doc(db, 'stores', storeId, 'customers', oldCust.id), {
+          outstandingBalance: Number((oldCust.outstandingBalance - oldUnpaidDelta).toFixed(2)),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (newCust && Math.abs(newUnpaidDelta) > 0.001) {
+        batch.update(doc(db, 'stores', storeId, 'customers', newCust.id), {
+          outstandingBalance: Number((newCust.outstandingBalance + newUnpaidDelta).toFixed(2)),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Keep linked auto-settlement ledger entries synchronized
+    const linkedSettlements = ledgerEntries.filter(
+      (le) =>
+        le.voucherNo === oldInvoice.invoiceNo &&
+        (le.partyId === oldInvoice.customerId ||
+          le.partyName.trim().toLowerCase() === oldInvoice.customerName.trim().toLowerCase())
+    );
+    for (const le of linkedSettlements) {
+      batch.delete(doc(db, 'stores', storeId, 'ledgerEntries', le.id));
+    }
+    if (updatedInvoice.paymentStatus === 'paid') {
+      batch.set(doc(db, 'stores', storeId, 'ledgerEntries', makeSafeId('led')), {
+        storeId,
+        voucherNo: clampStr(updatedInvoice.invoiceNo, 48),
+        entryType: updatedInvoice.voucherType === 'purchase' ? 'payment' : 'receipt',
+        accountHead: updatedInvoice.voucherType === 'purchase' ? 'Purchase Account' : 'Sales Account',
+        partyId: clampStr(updatedInvoice.customerId, 128),
+        partyName: clampStr(updatedInvoice.customerName, 120),
+        amount: clampNum(updatedInvoice.grandTotal),
+        paymentMode: updatedInvoice.paymentMode === 'card' ? 'bank' : updatedInvoice.paymentMode,
+        narration: clampStr(`${updatedInvoice.voucherType.toUpperCase()} settlement ${updatedInvoice.invoiceNo}`, 240),
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'INVOICE_UPDATED',
+      entityType: 'invoice',
+      entityId: oldInvoice.id,
+      summary: clampStr(
+        `Edited ${updatedInvoice.voucherType.toUpperCase()} ${updatedInvoice.invoiceNo} for ${updatedInvoice.customerName} (${oldInvoice.grandTotal.toFixed(2)} -> ${updatedInvoice.grandTotal.toFixed(2)})`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/invoices/${oldInvoice.id}`);
+  }
+}
+
+export async function deleteInvoiceAtomic(params: {
+  storeId: string;
+  invoice: Invoice;
+  catalogProducts: Product[];
+  customers: Customer[];
+  ledgerEntries: LedgerEntry[];
+  actorRole: UserRole;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const { storeId, invoice, catalogProducts, customers, ledgerEntries, actorRole } = params;
+
+  try {
+    const batch = writeBatch(db);
+
+    // Reverse stock impact of the deleted invoice
+    const createSign = invoice.voucherType === 'purchase' || invoice.voucherType === 'credit_note' ? 1 : -1;
+    const stockReversalMap = new Map<string, number>();
+    for (const it of invoice.items) {
+      stockReversalMap.set(it.productId, (stockReversalMap.get(it.productId) ?? 0) - it.qty * createSign);
+    }
+    for (const [pid, delta] of stockReversalMap.entries()) {
+      const prod = catalogProducts.find((p) => p.id === pid);
+      if (prod && Math.abs(delta) > 0.0001) {
+        const nextQty = Math.max(0, Number((prod.stockQty + delta).toFixed(3)));
+        batch.update(doc(db, 'stores', storeId, 'products', prod.id), {
+          stockQty: nextQty,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Reverse unpaid customer/supplier outstanding balance
+    const cust = customers.find((c) => c.id === invoice.customerId) ?? null;
+    if (cust && invoice.paymentStatus !== 'paid') {
+      const oldDelta = invoice.voucherType === 'purchase' ? -invoice.grandTotal : invoice.grandTotal;
+      batch.update(doc(db, 'stores', storeId, 'customers', cust.id), {
+        outstandingBalance: Number((cust.outstandingBalance - oldDelta).toFixed(2)),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Remove auto-created settlement ledger entries for this invoice
+    const linkedSettlements = ledgerEntries.filter(
+      (le) =>
+        le.voucherNo === invoice.invoiceNo &&
+        (le.partyId === invoice.customerId ||
+          le.partyName.trim().toLowerCase() === invoice.customerName.trim().toLowerCase())
+    );
+    for (const le of linkedSettlements) {
+      batch.delete(doc(db, 'stores', storeId, 'ledgerEntries', le.id));
+    }
+
+    batch.delete(doc(db, 'stores', storeId, 'invoices', invoice.id));
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'INVOICE_DELETED',
+      entityType: 'invoice',
+      entityId: invoice.id,
+      summary: clampStr(
+        `Deleted ${invoice.voucherType.toUpperCase()} ${invoice.invoiceNo} for ${invoice.customerName} (${invoice.grandTotal.toFixed(2)}) & reversed stock/balance`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/invoices/${invoice.id}`);
+  }
+}
+
+export async function markInvoicePaid(
+  storeId: string,
+  invoice: Invoice,
+  actorRole: UserRole,
+  customerToAdjust?: Customer | null
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'stores', storeId, 'invoices', invoice.id), {
+      paymentStatus: 'paid',
+      updatedAt: serverTimestamp(),
+    });
+    if (customerToAdjust && invoice.paymentStatus !== 'paid') {
+      const settleDelta = invoice.voucherType === 'purchase' ? invoice.grandTotal : -invoice.grandTotal;
+      batch.update(doc(db, 'stores', storeId, 'customers', customerToAdjust.id), {
+        outstandingBalance: Number((customerToAdjust.outstandingBalance + settleDelta).toFixed(2)),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'stores', storeId, 'ledgerEntries', makeSafeId('led')), {
+      storeId,
+      voucherNo: clampStr(invoice.invoiceNo, 48),
+      entryType: invoice.voucherType === 'purchase' ? 'payment' : 'receipt',
+      accountHead: invoice.voucherType === 'purchase' ? 'Accounts Payable' : 'Accounts Receivable',
+      partyId: clampStr(invoice.customerId, 128),
+      partyName: clampStr(invoice.customerName, 120),
+      amount: clampNum(invoice.grandTotal),
+      paymentMode: 'upi',
+      narration: clampStr(`Marked invoice ${invoice.invoiceNo} settled`, 240),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'INVOICE_SETTLED',
+      entityType: 'invoice',
+      entityId: invoice.id,
+      summary: clampStr(`Marked ${invoice.invoiceNo} as paid`, 300),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/invoices/${invoice.id}`);
+  }
+}
+
+export async function addLedgerEntry(
+  storeId: string,
+  entry: Omit<LedgerEntry, 'id' | 'storeId' | 'createdBy' | 'createdAt'>,
+  actorRole: UserRole,
+  customerToAdjust?: Customer | null
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const entryId = makeSafeId('led');
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'stores', storeId, 'ledgerEntries', entryId), {
+      storeId,
+      voucherNo: clampStr(entry.voucherNo, 48),
+      entryType: entry.entryType,
+      accountHead: clampStr(entry.accountHead, 80),
+      partyId: clampStr(entry.partyId, 128),
+      partyName: clampStr(entry.partyName, 120),
+      amount: clampNum(entry.amount),
+      paymentMode: entry.paymentMode,
+      narration: clampStr(entry.narration, 240),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+    });
+
+    if (customerToAdjust) {
+      const delta = entry.entryType === 'receipt' ? -entry.amount : entry.entryType === 'payment' ? entry.amount : 0;
+      if (delta !== 0) {
+        batch.update(doc(db, 'stores', storeId, 'customers', customerToAdjust.id), {
+          outstandingBalance: Number((customerToAdjust.outstandingBalance + delta).toFixed(2)),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'User', 100),
+      actorRole,
+      action: 'LEDGER_VOUCHER_ADDED',
+      entityType: 'ledgerEntry',
+      entityId: entryId,
+      summary: clampStr(`${entry.entryType.toUpperCase()} ${entry.voucherNo}: ${entry.accountHead} (${entry.amount.toFixed(2)})`, 300),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `stores/${storeId}/ledgerEntries/${entryId}`);
+  }
+}
+
+export async function saveStoreMember(
+  storeId: string,
+  member: {
+    uid: string;
+    email: string;
+    displayName: string;
+    role: UserRole;
+    status: 'active' | 'revoked';
+    permissions?: MemberPermissions;
+  },
+  actorRole: UserRole,
+  isUpdate: boolean
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const uid = clampStr(member.uid, 128);
+  if (!/^[a-zA-Z0-9_-]+$/.test(uid)) {
+    throw new Error('Member UID must contain only letters, numbers, underscores, or hyphens');
+  }
+
+  const effectivePerms = member.role === 'owner'
+    ? getDefaultPermissions('owner')
+    : member.permissions ?? getDefaultPermissions(member.role);
+
+  const sanitizedPerms: MemberPermissions = {
+    createBills: Boolean(effectivePerms.createBills),
+    editBills: Boolean(effectivePerms.editBills),
+    deleteBills: Boolean(effectivePerms.deleteBills),
+    adjustStock: Boolean(effectivePerms.adjustStock),
+    manageProducts: Boolean(effectivePerms.manageProducts),
+    manageParties: Boolean(effectivePerms.manageParties),
+    manageAccounts: Boolean(effectivePerms.manageAccounts),
+    viewAuditLogs: Boolean(effectivePerms.viewAuditLogs),
+    manageIntegrations: Boolean(effectivePerms.manageIntegrations),
+  };
+
+  try {
+    const batch = writeBatch(db);
+    if (isUpdate) {
+      batch.update(doc(db, 'stores', storeId, 'members', uid), {
+        displayName: clampStr(member.displayName, 100),
+        role: member.role,
+        status: member.status,
+        permissions: sanitizedPerms,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(doc(db, 'stores', storeId, 'members', uid), {
+        uid,
+        email: clampStr(member.email, 160),
+        displayName: clampStr(member.displayName, 100),
+        role: member.role,
+        status: member.status,
+        addedBy: user.uid,
+        permissions: sanitizedPerms,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const enabledList = (Object.keys(sanitizedPerms) as Array<keyof MemberPermissions>)
+      .filter((k) => sanitizedPerms[k])
+      .join(', ');
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'Owner', 100),
+      actorRole,
+      action: isUpdate ? 'RBAC_MEMBER_UPDATED' : 'RBAC_MEMBER_ADDED',
+      entityType: 'member',
+      entityId: uid,
+      summary: clampStr(
+        `${isUpdate ? 'Updated' : 'Granted'} ${member.role} (${member.status}) access for ${member.displayName} [${enabledList || 'none'}]`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/members/${uid}`);
+  }
+}
+
+export async function saveIntegration(
+  storeId: string,
+  integration: Omit<IntegrationConfig, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'>,
+  actorRole: UserRole,
+  existingId?: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const integrationId = existingId || makeSafeId('int');
+
+  try {
+    const batch = writeBatch(db);
+    const data = {
+      storeId,
+      name: clampStr(integration.name, 80),
+      provider: integration.provider,
+      endpointUrl: clampStr(integration.endpointUrl, 240),
+      eventTrigger: integration.eventTrigger,
+      enabled: Boolean(integration.enabled),
+      lastTriggeredAt: clampStr(integration.lastTriggeredAt, 40),
+      lastStatus: clampStr(integration.lastStatus, 80),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (existingId) {
+      batch.update(doc(db, 'stores', storeId, 'integrations', integrationId), data);
+    } else {
+      batch.set(doc(db, 'stores', storeId, 'integrations', integrationId), {
+        ...data,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'Owner', 100),
+      actorRole,
+      action: existingId ? 'INTEGRATION_UPDATED' : 'INTEGRATION_CREATED',
+      entityType: 'integration',
+      entityId: integrationId,
+      summary: clampStr(`${existingId ? 'Updated' : 'Configured'} ${data.provider} connector "${data.name}"`, 300),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, `stores/${storeId}/integrations/${integrationId}`);
+  }
+}
+
+export async function testDispatchIntegration(
+  storeId: string,
+  integration: IntegrationConfig,
+  actorRole: UserRole
+): Promise<{ delivered: boolean; statusCode?: number; error?: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+  const token = await user.getIdToken();
+
+  const resp = await fetch('/api/integrations/dispatch', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      endpointUrl: integration.endpointUrl,
+      eventType: integration.eventTrigger === 'all' ? 'test_ping' : integration.eventTrigger,
+      storeId,
+      payload: { test: true, storeId, connector: integration.name },
+    }),
+  });
+
+  const result = (await resp.json()) as { delivered?: boolean; statusCode?: number; error?: string };
+  const statusLabel = result.delivered
+    ? `HTTP ${result.statusCode ?? 200} OK`
+    : `Failed: ${result.error || result.statusCode || 'Error'}`;
+
+  try {
+    await updateDoc(doc(db, 'stores', storeId, 'integrations', integration.id), {
+      lastTriggeredAt: new Date().toISOString().slice(0, 19),
+      lastStatus: clampStr(statusLabel, 80),
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'Manager', 100),
+      actorRole,
+      action: 'INTEGRATION_TESTED',
+      entityType: 'integration',
+      entityId: integration.id,
+      summary: clampStr(`Dispatched test event to "${integration.name}" -> ${statusLabel}`, 300),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal metadata update failure
+  }
+
+  return {
+    delivered: Boolean(result.delivered),
+    statusCode: result.statusCode,
+    error: result.error,
+  };
+}
+
+export async function restoreFromBackupJson(
+  storeId: string,
+  parsed: { products?: Partial<Product>[]; customers?: Partial<Customer>[] },
+  actorRole: UserRole
+): Promise<{ restoredProducts: number; restoredCustomers: number }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const batch = writeBatch(db);
+  let restoredProducts = 0;
+  let restoredCustomers = 0;
+
+  if (Array.isArray(parsed.products)) {
+    for (const p of parsed.products.slice(0, 100)) {
+      if (!p.name) continue;
+      const pid = p.id && /^[a-zA-Z0-9_-]+$/.test(p.id) ? p.id : makeSafeId('prod');
+      batch.set(doc(db, 'stores', storeId, 'products', pid), {
+        storeId,
+        sku: clampStr(p.sku || pid.slice(-6), 48),
+        barcode: clampStr(p.barcode, 64),
+        name: clampStr(p.name, 140),
+        category: clampStr(p.category || 'General', 64),
+        unit: clampStr(p.unit || 'pcs', 20),
+        purchasePrice: clampNum(p.purchasePrice),
+        sellingPrice: clampNum(p.sellingPrice),
+        mrp: clampNum(p.mrp),
+        gstRate: Math.min(28, clampNum(p.gstRate)),
+        hsnCode: clampStr(p.hsnCode, 16),
+        stockQty: clampNum(p.stockQty),
+        minStockLevel: clampNum(p.minStockLevel),
+        batchNo: clampStr(p.batchNo, 48),
+        expiryDate: clampStr(p.expiryDate, 24),
+        brandOrSalt: clampStr(p.brandOrSalt, 120),
+        variantSpec: clampStr(p.variantSpec, 120),
+        updatedBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      restoredProducts += 1;
+    }
+  }
+
+  if (Array.isArray(parsed.customers)) {
+    for (const c of parsed.customers.slice(0, 100)) {
+      if (!c.name) continue;
+      const cid = c.id && /^[a-zA-Z0-9_-]+$/.test(c.id) ? c.id : makeSafeId('cust');
+      batch.set(doc(db, 'stores', storeId, 'customers', cid), {
+        storeId,
+        name: clampStr(c.name, 120),
+        phone: clampStr(c.phone, 24),
+        email: clampStr(c.email, 160),
+        gstin: clampStr(c.gstin, 15),
+        ledgerType: c.ledgerType === 'supplier' || c.ledgerType === 'both' ? c.ledgerType : 'customer',
+        creditLimit: clampNum(c.creditLimit),
+        outstandingBalance: Number(c.outstandingBalance) || 0,
+        address: clampStr(c.address, 240),
+        notes: clampStr(c.notes, 300),
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      restoredCustomers += 1;
+    }
+  }
+
+  batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+    storeId,
+    actorUid: user.uid,
+    actorName: clampStr(user.displayName || user.email || 'Owner', 100),
+    actorRole,
+    action: 'BACKUP_RESTORED',
+    entityType: 'store',
+    entityId: storeId,
+    summary: clampStr(`Restored ${restoredProducts} products and ${restoredCustomers} customer ledgers from JSON backup`, 300),
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return { restoredProducts, restoredCustomers };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);
+  }
+}

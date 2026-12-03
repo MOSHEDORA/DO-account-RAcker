@@ -1,0 +1,6 @@
+{
+  "name": "DO-account-RAcker",
+  "description": "Offline-first retail accounting, inventory tracking, customer ledger, and automated GST reporting platform tailored for Vegetable Markets, Medical Shops, Hardware Stores, and Clothing Boutiques.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
