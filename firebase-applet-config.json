@@ -3,11 +3,8 @@
   "appId": "1:848199584794:web:de11703a1a97bccd0515a3",
   "apiKey": "AIzaSyBjVQtE7nJ4HeovMCjRvjyTANte6uXd1bg",
   "authDomain": "doaccountracker.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-eb9166b1-763e-4bef-accf-957b4af95e3a",
+  "firestoreDatabaseId": "(default)",
   "storageBucket": "doaccountracker.firebasestorage.app",
   "messagingSenderId": "848199584794",
-  "measurementId": "G-8B3HNF0F9X",
-  "oAuthClientId": "493911280754-qgjd6aru7bd2r691b0rvcd00gb0pt063.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
-
+  "measurementId": "G-8B3HNF0F9X"
 }
