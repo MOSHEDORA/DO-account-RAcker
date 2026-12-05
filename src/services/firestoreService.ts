@@ -307,10 +307,11 @@ export async function saveProduct(
   if (!user) throw new Error('Authentication required');
   const productId = existingId || makeSafeId('prod');
   const path = `stores/${storeId}/products/${productId}`;
+  const cleanEventDate = clampStr(product.eventDate, 24);
 
   try {
     const batch = writeBatch(db);
-    const baseData = {
+    const baseData: Record<string, unknown> = {
       storeId,
       sku: clampStr(product.sku || productId.slice(-6).toUpperCase(), 48),
       barcode: clampStr(product.barcode, 64),
@@ -331,6 +332,9 @@ export async function saveProduct(
       updatedBy: user.uid,
       updatedAt: serverTimestamp(),
     };
+    if (cleanEventDate) {
+      baseData.eventDate = cleanEventDate;
+    }
 
     if (existingId) {
       batch.update(doc(db, 'stores', storeId, 'products', productId), baseData);
@@ -349,7 +353,11 @@ export async function saveProduct(
       action: existingId ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED',
       entityType: 'product',
       entityId: productId,
-      summary: clampStr(`${existingId ? 'Updated' : 'Added'} SKU "${baseData.name}" (Qty: ${baseData.stockQty} ${baseData.unit})`, 300),
+      summary: clampStr(
+        `${existingId ? 'Updated' : 'Added'} SKU "${String(baseData.name)}" (Qty: ${String(baseData.stockQty)} ${String(baseData.unit)})${cleanEventDate ? ` · Date ${cleanEventDate}` : ''}`,
+        300
+      ),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -369,11 +377,13 @@ export async function adjustProductStockAtomic(params: {
   notes: string;
   recordWastageLedger: boolean;
   actorRole: UserRole;
+  eventDate?: string;
+  voucherNo?: string;
 }): Promise<number> {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required');
 
-  const { storeId, product, adjustmentType, qtyInput, reason, notes, recordWastageLedger, actorRole } = params;
+  const { storeId, product, adjustmentType, qtyInput, reason, notes, recordWastageLedger, actorRole, eventDate, voucherNo } = params;
   const cleanQty = clampNum(qtyInput);
   let nextQty = product.stockQty;
   if (adjustmentType === 'add') {
@@ -387,6 +397,8 @@ export async function adjustProductStockAtomic(params: {
   const delta = Number((nextQty - product.stockQty).toFixed(3));
   const cleanReason = clampStr(reason || 'Stock Audit Adjustment', 80);
   const cleanNotes = clampStr(notes, 160);
+  const cleanEventDate = clampStr(eventDate, 24);
+  const cleanVoucherNo = clampStr(voucherNo, 48) || `ADJ-${Date.now().toString().slice(-6)}`;
 
   try {
     const batch = writeBatch(db);
@@ -402,7 +414,7 @@ export async function adjustProductStockAtomic(params: {
       const lossOrGain = Number((Math.abs(delta) * product.purchasePrice).toFixed(2));
       batch.set(doc(db, 'stores', storeId, 'ledgerEntries', entryId), {
         storeId,
-        voucherNo: `ADJ-${Date.now().toString().slice(-6)}`,
+        voucherNo: cleanVoucherNo,
         entryType: isReduction ? 'wastage' : 'journal',
         accountHead: 'Inventory Adjustment',
         partyId: product.id,
@@ -413,6 +425,7 @@ export async function adjustProductStockAtomic(params: {
           `Stock ${isReduction ? 'reduction' : 'addition'} (${delta >= 0 ? '+' : ''}${delta} ${product.unit}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}`,
           240
         ),
+        ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
         createdBy: user.uid,
         createdAt: serverTimestamp(),
       });
@@ -427,9 +440,10 @@ export async function adjustProductStockAtomic(params: {
       entityType: 'product',
       entityId: product.id,
       summary: clampStr(
-        `Adjusted "${product.name}" (${product.sku}): ${product.stockQty} -> ${nextQty} ${product.unit} (${delta >= 0 ? '+' : ''}${delta}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}`,
+        `Adjusted "${product.name}" (${product.sku}): ${product.stockQty} -> ${nextQty} ${product.unit} (${delta >= 0 ? '+' : ''}${delta}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}${cleanEventDate ? ` · Date ${cleanEventDate}` : ''}`,
         300
       ),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -465,11 +479,13 @@ export async function saveCustomer(
   storeId: string,
   customer: Omit<Customer, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'>,
   actorRole: UserRole,
-  existingId?: string
+  existingId?: string,
+  eventDate?: string
 ): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required');
   const customerId = existingId || makeSafeId('cust');
+  const cleanEventDate = clampStr(eventDate, 24);
 
   try {
     const batch = writeBatch(db);
@@ -505,7 +521,11 @@ export async function saveCustomer(
       action: existingId ? 'CUSTOMER_UPDATED' : 'CUSTOMER_CREATED',
       entityType: 'customer',
       entityId: customerId,
-      summary: clampStr(`${existingId ? 'Updated' : 'Created'} ${data.ledgerType} ledger "${data.name}"`, 300),
+      summary: clampStr(
+        `${existingId ? 'Updated' : 'Created'} ${data.ledgerType} ledger "${data.name}"${cleanEventDate ? ` · Date ${cleanEventDate}` : ''}`,
+        300
+      ),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -537,10 +557,15 @@ export async function removeCustomer(storeId: string, customer: Customer, actorR
   }
 }
 
+export function createProductDraftId(): string {
+  return makeSafeId('prod');
+}
+
 export async function createInvoiceAtomic(params: {
   storeId: string;
   invoice: Omit<Invoice, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'>;
   catalogProducts: Product[];
+  newProducts?: Array<Omit<Product, 'storeId' | 'updatedBy' | 'createdAt' | 'updatedAt'>>;
   selectedCustomer: Customer | null;
   actorRole: UserRole;
   integrations: IntegrationConfig[];
@@ -548,8 +573,9 @@ export async function createInvoiceAtomic(params: {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required');
 
-  const { storeId, invoice, catalogProducts, selectedCustomer, actorRole, integrations } = params;
+  const { storeId, invoice, catalogProducts, newProducts = [], selectedCustomer, actorRole, integrations } = params;
   const invoiceId = makeSafeId('inv');
+  const cleanBillDate = clampStr(invoice.billDate, 24);
 
   try {
     const batch = writeBatch(db);
@@ -574,16 +600,51 @@ export async function createInvoiceAtomic(params: {
       items: itemsSliced,
       prescriptionRef: clampStr(invoice.prescriptionRef, 120),
       alterationNotes: clampStr(invoice.alterationNotes, 240),
+      ...(cleanBillDate ? { billDate: cleanBillDate } : {}),
       createdBy: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
+    const newProductIds = new Set<string>();
+    for (const np of newProducts.slice(0, 50)) {
+      const pid = np.id && /^[a-zA-Z0-9_-]+$/.test(np.id) ? np.id : makeSafeId('prod');
+      newProductIds.add(pid);
+      batch.set(doc(db, 'stores', storeId, 'products', pid), {
+        storeId,
+        sku: clampStr(np.sku || pid.slice(-6).toUpperCase(), 48),
+        barcode: clampStr(np.barcode, 64),
+        name: clampStr(np.name, 140),
+        category: clampStr(np.category || 'General', 64),
+        unit: clampStr(np.unit || 'pcs', 20),
+        purchasePrice: clampNum(np.purchasePrice),
+        sellingPrice: clampNum(np.sellingPrice),
+        mrp: clampNum(np.mrp),
+        gstRate: Math.min(28, clampNum(np.gstRate)),
+        hsnCode: clampStr(np.hsnCode, 16),
+        stockQty: clampNum(np.stockQty),
+        minStockLevel: clampNum(np.minStockLevel),
+        batchNo: clampStr(np.batchNo, 48),
+        expiryDate: clampStr(np.expiryDate, 24),
+        brandOrSalt: clampStr(np.brandOrSalt, 120),
+        variantSpec: clampStr(np.variantSpec, 120),
+        ...(cleanBillDate ? { eventDate: cleanBillDate } : {}),
+        updatedBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     const lowStockAlerts: Array<{ sku: string; name: string; stockQty: number }> = [];
+    const existingQtyDelta = new Map<string, number>();
     for (const item of itemsSliced) {
-      const prod = catalogProducts.find((p) => p.id === item.productId);
-      if (prod) {
-        const delta = invoice.voucherType === 'purchase' || invoice.voucherType === 'credit_note' ? item.qty : -item.qty;
+      if (newProductIds.has(item.productId)) continue;
+      const delta = invoice.voucherType === 'purchase' || invoice.voucherType === 'credit_note' ? item.qty : -item.qty;
+      existingQtyDelta.set(item.productId, (existingQtyDelta.get(item.productId) ?? 0) + delta);
+    }
+    for (const [pid, delta] of existingQtyDelta.entries()) {
+      const prod = catalogProducts.find((p) => p.id === pid);
+      if (prod && Math.abs(delta) > 0.0001) {
         const nextQty = Math.max(0, Number((prod.stockQty + delta).toFixed(3)));
         batch.update(doc(db, 'stores', storeId, 'products', prod.id), {
           stockQty: nextQty,
@@ -616,6 +677,7 @@ export async function createInvoiceAtomic(params: {
         amount: clampNum(invoice.grandTotal),
         paymentMode: invoice.paymentMode === 'card' ? 'bank' : invoice.paymentMode,
         narration: clampStr(`${invoice.voucherType.toUpperCase()} settlement ${invoice.invoiceNo}`, 240),
+        ...(cleanBillDate ? { eventDate: cleanBillDate } : {}),
         createdBy: user.uid,
         createdAt: serverTimestamp(),
       });
@@ -629,7 +691,11 @@ export async function createInvoiceAtomic(params: {
       action: 'INVOICE_CREATED',
       entityType: 'invoice',
       entityId: invoiceId,
-      summary: clampStr(`${invoice.voucherType.toUpperCase()} ${invoice.invoiceNo} for ${invoice.customerName} (${invoice.grandTotal.toFixed(2)})`, 300),
+      summary: clampStr(
+        `${invoice.voucherType.toUpperCase()} ${invoice.invoiceNo} for ${invoice.customerName} (${invoice.grandTotal.toFixed(2)})${newProductIds.size > 0 ? ` · Added ${newProductIds.size} new SKU(s)` : ''}${cleanBillDate ? ` · Date ${cleanBillDate}` : ''}`,
+        300
+      ),
+      ...(cleanBillDate ? { eventDate: cleanBillDate } : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -693,6 +759,8 @@ export async function updateInvoiceAtomic(params: {
     throw new Error('Invoice must contain at least one line item');
   }
 
+  const cleanBillDate = clampStr(updatedInvoice.billDate, 24);
+
   try {
     const batch = writeBatch(db);
 
@@ -714,6 +782,7 @@ export async function updateInvoiceAtomic(params: {
       items: itemsSliced,
       prescriptionRef: clampStr(updatedInvoice.prescriptionRef, 120),
       alterationNotes: clampStr(updatedInvoice.alterationNotes, 240),
+      ...(cleanBillDate ? { billDate: cleanBillDate } : {}),
       updatedAt: serverTimestamp(),
     });
 
@@ -805,6 +874,7 @@ export async function updateInvoiceAtomic(params: {
         amount: clampNum(updatedInvoice.grandTotal),
         paymentMode: updatedInvoice.paymentMode === 'card' ? 'bank' : updatedInvoice.paymentMode,
         narration: clampStr(`${updatedInvoice.voucherType.toUpperCase()} settlement ${updatedInvoice.invoiceNo}`, 240),
+        ...(cleanBillDate ? { eventDate: cleanBillDate } : {}),
         createdBy: user.uid,
         createdAt: serverTimestamp(),
       });
@@ -819,9 +889,10 @@ export async function updateInvoiceAtomic(params: {
       entityType: 'invoice',
       entityId: oldInvoice.id,
       summary: clampStr(
-        `Edited ${updatedInvoice.voucherType.toUpperCase()} ${updatedInvoice.invoiceNo} for ${updatedInvoice.customerName} (${oldInvoice.grandTotal.toFixed(2)} -> ${updatedInvoice.grandTotal.toFixed(2)})`,
+        `Edited ${updatedInvoice.voucherType.toUpperCase()} ${updatedInvoice.invoiceNo} for ${updatedInvoice.customerName} (${oldInvoice.grandTotal.toFixed(2)} -> ${updatedInvoice.grandTotal.toFixed(2)})${cleanBillDate ? ` · Date ${cleanBillDate}` : ''}`,
         300
       ),
+      ...(cleanBillDate ? { eventDate: cleanBillDate } : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -913,10 +984,12 @@ export async function markInvoicePaid(
   storeId: string,
   invoice: Invoice,
   actorRole: UserRole,
-  customerToAdjust?: Customer | null
+  customerToAdjust?: Customer | null,
+  eventDate?: string
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
+  const cleanEventDate = clampStr(eventDate, 24);
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'stores', storeId, 'invoices', invoice.id), {
@@ -940,6 +1013,7 @@ export async function markInvoicePaid(
       amount: clampNum(invoice.grandTotal),
       paymentMode: 'upi',
       narration: clampStr(`Marked invoice ${invoice.invoiceNo} settled`, 240),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdBy: user.uid,
       createdAt: serverTimestamp(),
     });
@@ -952,6 +1026,7 @@ export async function markInvoicePaid(
       entityType: 'invoice',
       entityId: invoice.id,
       summary: clampStr(`Marked ${invoice.invoiceNo} as paid`, 300),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdAt: serverTimestamp(),
     });
     await batch.commit();
@@ -969,6 +1044,7 @@ export async function addLedgerEntry(
   const user = auth.currentUser;
   if (!user) return;
   const entryId = makeSafeId('led');
+  const cleanEventDate = clampStr(entry.eventDate, 24);
 
   try {
     const batch = writeBatch(db);
@@ -982,6 +1058,7 @@ export async function addLedgerEntry(
       amount: clampNum(entry.amount),
       paymentMode: entry.paymentMode,
       narration: clampStr(entry.narration, 240),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdBy: user.uid,
       createdAt: serverTimestamp(),
     });
@@ -1004,7 +1081,11 @@ export async function addLedgerEntry(
       action: 'LEDGER_VOUCHER_ADDED',
       entityType: 'ledgerEntry',
       entityId: entryId,
-      summary: clampStr(`${entry.entryType.toUpperCase()} ${entry.voucherNo}: ${entry.accountHead} (${entry.amount.toFixed(2)})`, 300),
+      summary: clampStr(
+        `${entry.entryType.toUpperCase()} ${entry.voucherNo}: ${entry.accountHead} (${entry.amount.toFixed(2)})${cleanEventDate ? ` · Date ${cleanEventDate}` : ''}`,
+        300
+      ),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -1096,6 +1177,39 @@ export async function saveStoreMember(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/members/${uid}`);
+  }
+}
+
+export async function removeStoreMember(
+  storeId: string,
+  member: StoreMember,
+  actorRole: UserRole
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+  if (member.role === 'owner') {
+    throw new Error('Store owner account cannot be deleted.');
+  }
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'stores', storeId, 'members', member.uid));
+    batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
+      storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'Owner', 100),
+      actorRole,
+      action: 'RBAC_MEMBER_DELETED',
+      entityType: 'member',
+      entityId: member.uid,
+      summary: clampStr(
+        `Removed team member "${member.displayName || member.email || member.uid}" (${member.role})`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/members/${member.uid}`);
   }
 }
 

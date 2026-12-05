@@ -25,7 +25,7 @@ import type {
   UserRole,
   WidgetId,
 } from '../types';
-import { computeGstReport, formatCurrency } from '../utils/gstAndExport';
+import { computeGstReport, formatCurrency, formatEventDate } from '../utils/gstAndExport';
 
 interface DashboardViewProps {
   store: StoreProfile;
@@ -554,7 +554,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <span className={inv.voucherType === 'purchase' ? 'text-indigo-700 font-semibold' : inv.voucherType === 'credit_note' ? 'text-rose-700 font-semibold' : 'text-emerald-700 font-semibold'}>
                           {inv.voucherType.toUpperCase()}
                         </span>{' '}
-                        · {inv.invoiceNo} · {inv.paymentMode.toUpperCase()}
+                        · {inv.invoiceNo} · {inv.paymentMode.toUpperCase()} · {formatEventDate(inv.billDate, inv.createdAt)}
                       </div>
                     </div>
                     <div className="text-right shrink-0">

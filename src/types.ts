@@ -94,6 +94,7 @@ export interface Product {
   expiryDate: string;
   brandOrSalt: string;
   variantSpec: string;
+  eventDate?: string;
   updatedBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -156,6 +157,7 @@ export interface Invoice {
   items: InvoiceLineItem[];
   prescriptionRef: string;
   alterationNotes: string;
+  billDate?: string;
   createdBy: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -172,6 +174,7 @@ export interface LedgerEntry {
   amount: number;
   paymentMode: 'cash' | 'upi' | 'bank' | 'credit';
   narration: string;
+  eventDate?: string;
   createdBy: string;
   createdAt?: unknown;
 }
@@ -186,6 +189,7 @@ export interface AuditLog {
   entityType: string;
   entityId: string;
   summary: string;
+  eventDate?: string;
   createdAt?: unknown;
 }
 

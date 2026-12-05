@@ -17,6 +17,7 @@ import {
   exportGstr1Csv,
   exportTallyXml,
   formatCurrency,
+  getEffectiveDateObj,
   matchesDateRange,
 } from '../utils/gstAndExport';
 
@@ -84,7 +85,7 @@ export const GstReportsView: React.FC<GstReportsViewProps> = ({
     const prodQ = productFilter.trim().toLowerCase();
 
     return invoices.filter((inv) => {
-      if (!matchesDateRange(inv.createdAt, dateFrom, dateTo)) return false;
+      if (!matchesDateRange(getEffectiveDateObj(inv.billDate, inv.createdAt), dateFrom, dateTo)) return false;
 
       if (pq && !inv.customerName.toLowerCase().includes(pq) && !inv.customerGstin.toLowerCase().includes(pq)) {
         return false;

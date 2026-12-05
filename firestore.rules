@@ -148,7 +148,7 @@ service cloud.firestore {
 
     function isValidProduct(data, storeId) {
       return data.keys().hasAll(['storeId', 'sku', 'barcode', 'name', 'category', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'hsnCode', 'stockQty', 'minStockLevel', 'batchNo', 'expiryDate', 'brandOrSalt', 'variantSpec', 'updatedBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'sku', 'barcode', 'name', 'category', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'hsnCode', 'stockQty', 'minStockLevel', 'batchNo', 'expiryDate', 'brandOrSalt', 'variantSpec', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'sku', 'barcode', 'name', 'category', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'hsnCode', 'stockQty', 'minStockLevel', 'batchNo', 'expiryDate', 'brandOrSalt', 'variantSpec', 'eventDate', 'updatedBy', 'createdAt', 'updatedAt'])
         && isValidId(data.storeId) && data.storeId == storeId
         && data.sku is string && data.sku.size() >= 1 && data.sku.size() <= 48
         && data.barcode is string && data.barcode.size() <= 64
@@ -166,6 +166,7 @@ service cloud.firestore {
         && data.expiryDate is string && data.expiryDate.size() <= 24
         && data.brandOrSalt is string && data.brandOrSalt.size() <= 120
         && data.variantSpec is string && data.variantSpec.size() <= 120
+        && (!('eventDate' in data) || (data.eventDate is string && data.eventDate.size() <= 24))
         && isValidId(data.updatedBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -191,7 +192,7 @@ service cloud.firestore {
 
     function isValidInvoice(data, storeId) {
       return data.keys().hasAll(['storeId', 'invoiceNo', 'voucherType', 'customerId', 'customerName', 'customerGstin', 'supplyType', 'paymentMode', 'paymentStatus', 'subtotal', 'cgstTotal', 'sgstTotal', 'igstTotal', 'discountTotal', 'grandTotal', 'items', 'prescriptionRef', 'alterationNotes', 'createdBy', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'invoiceNo', 'voucherType', 'customerId', 'customerName', 'customerGstin', 'supplyType', 'paymentMode', 'paymentStatus', 'subtotal', 'cgstTotal', 'sgstTotal', 'igstTotal', 'discountTotal', 'grandTotal', 'items', 'prescriptionRef', 'alterationNotes', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'invoiceNo', 'voucherType', 'customerId', 'customerName', 'customerGstin', 'supplyType', 'paymentMode', 'paymentStatus', 'subtotal', 'cgstTotal', 'sgstTotal', 'igstTotal', 'discountTotal', 'grandTotal', 'items', 'prescriptionRef', 'alterationNotes', 'billDate', 'createdBy', 'createdAt', 'updatedAt'])
         && isValidId(data.storeId) && data.storeId == storeId
         && data.invoiceNo is string && data.invoiceNo.size() >= 1 && data.invoiceNo.size() <= 48
         && data.voucherType in ['sales', 'purchase', 'credit_note']
@@ -210,6 +211,7 @@ service cloud.firestore {
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 50 && data.items[0] is map
         && data.prescriptionRef is string && data.prescriptionRef.size() <= 120
         && data.alterationNotes is string && data.alterationNotes.size() <= 240
+        && (!('billDate' in data) || (data.billDate is string && data.billDate.size() <= 24))
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -217,7 +219,7 @@ service cloud.firestore {
 
     function isValidLedgerEntry(data, storeId) {
       return data.keys().hasAll(['storeId', 'voucherNo', 'entryType', 'accountHead', 'partyId', 'partyName', 'amount', 'paymentMode', 'narration', 'createdBy', 'createdAt'])
-        && data.keys().hasOnly(['storeId', 'voucherNo', 'entryType', 'accountHead', 'partyId', 'partyName', 'amount', 'paymentMode', 'narration', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['storeId', 'voucherNo', 'entryType', 'accountHead', 'partyId', 'partyName', 'amount', 'paymentMode', 'narration', 'eventDate', 'createdBy', 'createdAt'])
         && isValidId(data.storeId) && data.storeId == storeId
         && data.voucherNo is string && data.voucherNo.size() >= 1 && data.voucherNo.size() <= 48
         && data.entryType in ['receipt', 'payment', 'expense', 'journal', 'wastage']
@@ -227,13 +229,14 @@ service cloud.firestore {
         && data.amount is number && data.amount >= 0
         && data.paymentMode in ['cash', 'upi', 'bank', 'credit']
         && data.narration is string && data.narration.size() <= 240
+        && (!('eventDate' in data) || (data.eventDate is string && data.eventDate.size() <= 24))
         && isValidId(data.createdBy)
         && data.createdAt is timestamp;
     }
 
     function isValidAuditLog(data, storeId) {
       return data.keys().hasAll(['storeId', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'summary', 'createdAt'])
-        && data.keys().hasOnly(['storeId', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['storeId', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityId', 'summary', 'eventDate', 'createdAt'])
         && isValidId(data.storeId) && data.storeId == storeId
         && isValidId(data.actorUid) && data.actorUid == request.auth.uid
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
@@ -242,6 +245,7 @@ service cloud.firestore {
         && data.entityType is string && data.entityType.size() >= 1 && data.entityType.size() <= 48
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && (!('eventDate' in data) || (data.eventDate is string && data.eventDate.size() <= 24))
         && data.createdAt is timestamp;
     }
 
@@ -362,7 +366,7 @@ service cloud.firestore {
           && incoming().updatedBy == request.auth.uid
           && (
             isAdmin()
-            || (hasMemberPerm(storeId, 'manageProducts', storeRole(storeId) in ['owner', 'manager']) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'category', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'hsnCode', 'stockQty', 'minStockLevel', 'batchNo', 'expiryDate', 'brandOrSalt', 'variantSpec', 'updatedBy', 'updatedAt']))
+            || (hasMemberPerm(storeId, 'manageProducts', storeRole(storeId) in ['owner', 'manager']) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'barcode', 'name', 'category', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'hsnCode', 'stockQty', 'minStockLevel', 'batchNo', 'expiryDate', 'brandOrSalt', 'variantSpec', 'eventDate', 'updatedBy', 'updatedAt']))
             || (
               (
                 hasMemberPerm(storeId, 'adjustStock', storeRole(storeId) in ['owner', 'manager'])
@@ -426,7 +430,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             isAdmin()
-            || (hasMemberPerm(storeId, 'editBills', storeRole(storeId) in ['owner', 'manager', 'accountant']) && incoming().diff(existing()).affectedKeys().hasOnly(['invoiceNo', 'voucherType', 'customerId', 'customerName', 'customerGstin', 'supplyType', 'paymentMode', 'paymentStatus', 'subtotal', 'cgstTotal', 'sgstTotal', 'igstTotal', 'discountTotal', 'grandTotal', 'items', 'prescriptionRef', 'alterationNotes', 'updatedAt']))
+            || (hasMemberPerm(storeId, 'editBills', storeRole(storeId) in ['owner', 'manager', 'accountant']) && incoming().diff(existing()).affectedKeys().hasOnly(['invoiceNo', 'voucherType', 'customerId', 'customerName', 'customerGstin', 'supplyType', 'paymentMode', 'paymentStatus', 'subtotal', 'cgstTotal', 'sgstTotal', 'igstTotal', 'discountTotal', 'grandTotal', 'items', 'prescriptionRef', 'alterationNotes', 'billDate', 'updatedAt']))
             || (existing().paymentStatus != 'paid' && hasMemberPerm(storeId, 'manageAccounts', storeRole(storeId) in ['owner', 'manager', 'accountant']) && incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'paymentMode', 'updatedAt']))
           );
         allow delete: if isValidId(storeId) && isValidId(invoiceId) && (hasMemberPerm(storeId, 'deleteBills', storeRole(storeId) == 'owner') || isAdmin());

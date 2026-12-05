@@ -88,6 +88,7 @@
         "expiryDate": { "type": "string", "maxLength": 24 },
         "brandOrSalt": { "type": "string", "maxLength": 120 },
         "variantSpec": { "type": "string", "maxLength": 120 },
+        "eventDate": { "type": "string", "maxLength": 24 },
         "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -138,6 +139,7 @@
         "items": { "type": "array" },
         "prescriptionRef": { "type": "string", "maxLength": 120 },
         "alterationNotes": { "type": "string", "maxLength": 240 },
+        "billDate": { "type": "string", "maxLength": 24 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -158,6 +160,7 @@
         "amount": { "type": "number" },
         "paymentMode": { "type": "string", "enum": ["cash", "upi", "bank", "credit"], "maxLength": 16 },
         "narration": { "type": "string", "maxLength": 240 },
+        "eventDate": { "type": "string", "maxLength": 24 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -176,6 +179,7 @@
         "entityType": { "type": "string", "minLength": 1, "maxLength": 48 },
         "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "eventDate": { "type": "string", "maxLength": 24 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["storeId", "actorUid", "actorName", "actorRole", "action", "entityType", "entityId", "summary", "createdAt"]

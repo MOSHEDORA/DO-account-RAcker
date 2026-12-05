@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Edit3,
+  PackagePlus,
   Printer,
   QrCode,
   ReceiptText,
@@ -26,9 +27,10 @@ import type {
   StoreProfile,
   UserRole,
 } from '../types';
-import { createInvoiceAtomic } from '../services/firestoreService';
-import { formatCurrency, formatFirestoreDate } from '../utils/gstAndExport';
+import { createInvoiceAtomic, createProductDraftId } from '../services/firestoreService';
+import { formatCurrency, formatEventDate, getTodayInputDate } from '../utils/gstAndExport';
 import { BillDeleteConfirmModal, BillEditModal } from './BillEditModal';
+import { BillWisePurchaseModal } from './BillWisePurchaseModal';
 import { ReceiptPrintModal, type PrintTarget } from './ReceiptPrintModal';
 
 interface PosBillingViewProps {
@@ -75,8 +77,17 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
   const canBill = permissions.createBills;
   const canEditBills = permissions.editBills;
   const canDeleteBills = permissions.deleteBills;
+  const canManageProducts = permissions.manageProducts;
+
+  const getAutoBillNo = (type: 'sales' | 'purchase' | 'credit_note', count: number) => {
+    const prefix = type === 'purchase' ? 'PUR' : type === 'credit_note' ? 'CRN' : 'INV';
+    return `${prefix}-${new Date().getFullYear()}-${String(count + 101).padStart(4, '0')}`;
+  };
 
   const [voucherType, setVoucherType] = useState<'sales' | 'purchase' | 'credit_note'>('sales');
+  const [billNo, setBillNo] = useState<string>(() => getAutoBillNo('sales', invoices.length));
+  const [isManualBillNo, setIsManualBillNo] = useState(false);
+  const [billDate, setBillDate] = useState<string>(getTodayInputDate());
   const [supplyType, setSupplyType] = useState<'intra_state' | 'inter_state'>('intra_state');
   const [customerId, setCustomerId] = useState<string>('walkin');
   const [paymentMode, setPaymentMode] = useState<'cash' | 'upi' | 'card' | 'credit'>('upi');
@@ -85,6 +96,29 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
   const [posStockFilter, setPosStockFilter] = useState<'all' | 'in_stock' | 'low_stock'>('all');
   const [posSort, setPosSort] = useState<'name_asc' | 'price_asc' | 'price_desc' | 'qty_asc' | 'qty_desc'>('name_asc');
   const [cart, setCart] = useState<CartRow[]>([]);
+  const [pendingNewProducts, setPendingNewProducts] = useState<
+    Array<Omit<Product, 'storeId' | 'updatedBy' | 'createdAt' | 'updatedAt'>>
+  >([]);
+  const [showNewItemModal, setShowNewItemModal] = useState(false);
+  const [showBillWiseModal, setShowBillWiseModal] = useState(false);
+  const [newItemDraft, setNewItemDraft] = useState({
+    name: '',
+    sku: '',
+    barcode: '',
+    category: vertical.categories[0],
+    unit: vertical.units[0],
+    qty: 1,
+    purchasePrice: 0,
+    sellingPrice: 0,
+    mrp: 0,
+    gstRate: store.businessType === 'vegetable_market' ? 0 : 12,
+    hsnCode: '',
+    minStockLevel: 10,
+    batchNo: '',
+    expiryDate: '',
+    brandOrSalt: '',
+    variantSpec: '',
+  });
   const [prescriptionRef, setPrescriptionRef] = useState('');
   const [alterationNotes, setAlterationNotes] = useState('');
   const [scannerStatus, setScannerStatus] = useState<string>('USB / Bluetooth Scanner Ready');
@@ -102,6 +136,12 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
   const [billActionNotice, setBillActionNotice] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isManualBillNo) {
+      setBillNo(getAutoBillNo(voucherType, invoices.length));
+    }
+  }, [voucherType, invoices.length, isManualBillNo]);
 
   // Global keyboard-wedge barcode listener (triggers when user scans a barcode ending in Enter)
   useEffect(() => {
@@ -278,6 +318,76 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
       .slice(0, 15);
   }, [invoices, recentTypeFilter, recentSearch]);
 
+  const openQuickNewItemModal = () => {
+    const code = `${store.businessType.slice(0, 3).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    setNewItemDraft({
+      name: '',
+      sku: code,
+      barcode: `890${Math.floor(100000000 + Math.random() * 899999999)}`,
+      category: vertical.categories[0],
+      unit: vertical.units[0],
+      qty: 1,
+      purchasePrice: 0,
+      sellingPrice: 0,
+      mrp: 0,
+      gstRate: store.businessType === 'vegetable_market' ? 0 : 12,
+      hsnCode: '',
+      minStockLevel: 10,
+      batchNo: '',
+      expiryDate: '',
+      brandOrSalt: '',
+      variantSpec: '',
+    });
+    setShowNewItemModal(true);
+  };
+
+  const handleAddQuickNewItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newItemDraft.name.trim()) return;
+    const pid = createProductDraftId();
+    const qtyVal = Math.max(0.01, Number(newItemDraft.qty) || 1);
+    const rateVal = Math.max(0, Number(newItemDraft.purchasePrice) || 0);
+    const newProd: Omit<Product, 'storeId' | 'updatedBy' | 'createdAt' | 'updatedAt'> = {
+      id: pid,
+      sku: newItemDraft.sku.trim() || pid.slice(-6).toUpperCase(),
+      barcode: newItemDraft.barcode.trim(),
+      name: newItemDraft.name.trim(),
+      category: newItemDraft.category,
+      unit: newItemDraft.unit,
+      purchasePrice: rateVal,
+      sellingPrice: Math.max(rateVal, Number(newItemDraft.sellingPrice) || rateVal),
+      mrp: Number(newItemDraft.mrp) || Math.max(rateVal, Number(newItemDraft.sellingPrice) || rateVal),
+      gstRate: newItemDraft.gstRate,
+      hsnCode: newItemDraft.hsnCode.trim(),
+      stockQty: qtyVal,
+      minStockLevel: Math.max(0, Number(newItemDraft.minStockLevel) || 0),
+      batchNo: newItemDraft.batchNo.trim(),
+      expiryDate: newItemDraft.expiryDate.trim(),
+      brandOrSalt: newItemDraft.brandOrSalt.trim(),
+      variantSpec: newItemDraft.variantSpec.trim(),
+      eventDate: billDate || getTodayInputDate(),
+    };
+    setPendingNewProducts((prev) => [...prev, newProd]);
+    setCart((prev) => [
+      ...prev,
+      {
+        productId: pid,
+        sku: newProd.sku,
+        name: newProd.name,
+        category: newProd.category,
+        hsnCode: newProd.hsnCode,
+        unit: newProd.unit,
+        qty: qtyVal,
+        unitPrice: rateVal,
+        discountPct: 0,
+        gstRate: newProd.gstRate,
+        batchNo: newProd.batchNo,
+        expiryDate: newProd.expiryDate,
+      },
+    ]);
+    setShowNewItemModal(false);
+  };
+
   const handleCheckout = async () => {
     if (!canBill) {
       setErrorMsg('Your store permissions do not include creating new sales or purchase bills.');
@@ -287,15 +397,18 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
       setErrorMsg('Add at least one item to generate a GST invoice.');
       return;
     }
+    const cleanBillNo = billNo.trim();
+    if (!cleanBillNo) {
+      setErrorMsg(voucherType === 'purchase' ? 'Purchase Bill number is required.' : 'Bill / Invoice number is required.');
+      return;
+    }
 
     setSaving(true);
     setErrorMsg(null);
-    const nextNumber = invoices.length + 101;
-    const prefix = voucherType === 'purchase' ? 'PUR' : voucherType === 'credit_note' ? 'CRN' : 'INV';
-    const invoiceNo = `${prefix}-${new Date().getFullYear()}-${String(nextNumber).padStart(4, '0')}`;
+    const effectiveBillDate = billDate || getTodayInputDate();
 
     const invoicePayload = {
-      invoiceNo,
+      invoiceNo: cleanBillNo,
       voucherType,
       customerId: selectedCustomer?.id ?? 'walkin',
       customerName: selectedCustomer?.name ?? 'Walk-in Cash Customer',
@@ -312,19 +425,39 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
       items: computedLines,
       prescriptionRef,
       alterationNotes,
+      billDate: effectiveBillDate,
     };
+
+    const newProductsForBatch =
+      voucherType === 'purchase'
+        ? pendingNewProducts
+            .map((np) => {
+              const cartLine = computedLines.find((l) => l.productId === np.id);
+              if (!cartLine) return null;
+              return {
+                ...np,
+                stockQty: cartLine.qty,
+                purchasePrice: cartLine.unitPrice,
+                eventDate: effectiveBillDate,
+              };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+        : [];
 
     try {
       await createInvoiceAtomic({
         storeId: store.storeId,
         invoice: invoicePayload,
         catalogProducts: products,
+        newProducts: newProductsForBatch,
         selectedCustomer,
         actorRole: role,
         integrations,
       });
       setLastSavedInvoice(invoicePayload);
       setCart([]);
+      setPendingNewProducts([]);
+      setIsManualBillNo(false);
       setPrescriptionRef('');
       setAlterationNotes('');
     } catch (err) {
@@ -465,6 +598,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
               <span>No: {lastSavedInvoice.invoiceNo}</span>
               <span>{lastSavedInvoice.paymentMode.toUpperCase()}</span>
             </div>
+            <div>Date: {formatEventDate(lastSavedInvoice.billDate, undefined)}</div>
             <div>Party: {lastSavedInvoice.customerName}</div>
             {lastSavedInvoice.prescriptionRef && <div>Ref: {lastSavedInvoice.prescriptionRef}</div>}
             {lastSavedInvoice.alterationNotes && <div>Note: {lastSavedInvoice.alterationNotes}</div>}
@@ -620,6 +754,89 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
 
         {/* Right: Active Bill / Cart & GST Settlement */}
         <div className="lg:col-span-7 bg-white border border-slate-200 border-t-2 border-t-indigo-500 rounded-xl p-5 space-y-5 shadow-2xs">
+          <div className="grid sm:grid-cols-2 gap-3">
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-medium text-slate-600">
+                  {voucherType === 'purchase'
+                    ? 'Purchase Bill No. *'
+                    : voucherType === 'credit_note'
+                    ? 'Credit Note No. *'
+                    : 'Sales Bill / Invoice No. *'}
+                </label>
+                {isManualBillNo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsManualBillNo(false);
+                      setBillNo(getAutoBillNo(voucherType, invoices.length));
+                    }}
+                    className="text-[11px] font-semibold text-teal-700 hover:underline"
+                  >
+                    Auto
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                required
+                maxLength={48}
+                value={billNo}
+                onChange={(e) => {
+                  setIsManualBillNo(true);
+                  setBillNo(e.target.value);
+                }}
+                placeholder={voucherType === 'purchase' ? 'Enter supplier purchase bill #' : 'INV-2026-0101'}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                {voucherType === 'purchase'
+                  ? 'Purchase Bill Date *'
+                  : voucherType === 'credit_note'
+                  ? 'Credit Note Date *'
+                  : 'Sales Bill Date *'}
+              </label>
+              <input
+                type="date"
+                required
+                value={billDate}
+                onChange={(e) => setBillDate(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+              />
+            </div>
+          </div>
+
+          {voucherType === 'purchase' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/70 border border-indigo-200 rounded-lg px-3.5 py-2.5 text-xs">
+              <span className="text-indigo-900 font-medium">
+                Purchase Inward updates stock &amp; supplier ledger together.
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {canManageProducts && (
+                  <button
+                    type="button"
+                    onClick={openQuickNewItemModal}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg"
+                  >
+                    <PackagePlus className="w-3.5 h-3.5" />
+                    + New Stock Item
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowBillWiseModal(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-indigo-800 bg-white hover:bg-indigo-100 border border-indigo-200 rounded-lg"
+                >
+                  <ReceiptText className="w-3.5 h-3.5" />
+                  Bill-Wise Multi-Item Sheet
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Party / Customer</label>
@@ -934,7 +1151,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         <div className="font-mono font-semibold text-slate-900">{inv.invoiceNo}</div>
                         <div className="text-[11px] text-slate-400">
-                          {formatFirestoreDate(inv.createdAt)}
+                          {formatEventDate(inv.billDate, inv.createdAt)}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 uppercase font-mono text-[11px] whitespace-nowrap">
@@ -1034,6 +1251,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
           store={store}
           role={role}
           invoice={deletingInvoice}
+          invoices={invoices}
           products={products}
           customers={customers}
           ledgerEntries={ledgerEntries}
@@ -1049,6 +1267,171 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
           store={store}
           target={printTarget}
           onClose={() => setPrintTarget(null)}
+        />
+      )}
+
+      {showNewItemModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
+          <form
+            onSubmit={handleAddQuickNewItem}
+            className="bg-white border border-slate-200 rounded-xl w-full max-w-lg p-5 space-y-4 my-8"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Add New Stock Item to Purchase Bill</h3>
+                <p className="text-[11px] text-slate-500">
+                  Creates this SKU in Stock &amp; Inventory when you complete checkout.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewItemModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid sm:grid-cols-2 gap-3 text-xs">
+              <div className="sm:col-span-2">
+                <label className="block font-semibold text-slate-700 mb-1">Item Name *</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={140}
+                  value={newItemDraft.name}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, name: e.target.value })}
+                  placeholder="Enter new item name"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">SKU Code *</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={48}
+                  value={newItemDraft.sku}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, sku: e.target.value })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Category</label>
+                <select
+                  value={newItemDraft.category}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, category: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  {vertical.categories.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Purchase Qty *</label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="any"
+                  required
+                  value={newItemDraft.qty}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, qty: Number(e.target.value) })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Unit</label>
+                <select
+                  value={newItemDraft.unit}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, unit: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  {vertical.units.map((u) => (
+                    <option key={u} value={u}>{u}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Purchase Rate *</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  required
+                  value={newItemDraft.purchasePrice}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, purchasePrice: Number(e.target.value) })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Selling Price *</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  required
+                  value={newItemDraft.sellingPrice}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, sellingPrice: Number(e.target.value) })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">GST Rate (%)</label>
+                <select
+                  value={newItemDraft.gstRate}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, gstRate: Number(e.target.value) })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg bg-white"
+                >
+                  {[0, 5, 12, 18, 28].map((r) => (
+                    <option key={r} value={r}>{r}% GST</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">HSN / SAC</label>
+                <input
+                  type="text"
+                  maxLength={16}
+                  value={newItemDraft.hsnCode}
+                  onChange={(e) => setNewItemDraft({ ...newItemDraft, hsnCode: e.target.value })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowNewItemModal(false)}
+                className="px-4 py-2 text-xs border border-slate-200 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className={`px-4 py-2 text-xs font-semibold rounded-lg ${theme.primaryBtn}`}
+              >
+                Add Item to Bill
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showBillWiseModal && (
+        <BillWisePurchaseModal
+          store={store}
+          role={role}
+          permissions={permissions}
+          products={products}
+          customers={customers}
+          invoices={invoices}
+          integrations={integrations}
+          onClose={() => setShowBillWiseModal(false)}
+          onSaved={({ invoiceNo, billDate: savedDate, newSkuCount, updatedSkuCount }) =>
+            setBillActionNotice(
+              `Purchase Bill ${invoiceNo} (${savedDate}) saved: ${updatedSkuCount} existing item(s) updated and ${newSkuCount} new item(s) added to stock.`
+            )
+          }
         />
       )}
     </div>

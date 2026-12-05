@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Printer, X } from 'lucide-react';
 import type { Customer, Invoice, LedgerEntry, StoreProfile } from '../types';
-import { formatCurrency, formatFirestoreDate } from '../utils/gstAndExport';
+import { formatCurrency, formatEventDate, formatFirestoreDate } from '../utils/gstAndExport';
 
 export interface PartyTimelineRow {
   id: string;
@@ -160,7 +160,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                     <span className="font-bold">{target.invoice.invoiceNo}</span>
                   </div>
                   <div className="flex justify-between text-[11px]">
-                    <span>Date: {formatFirestoreDate(target.invoice.createdAt)}</span>
+                    <span>Date: {formatEventDate(target.invoice.billDate, target.invoice.createdAt)}</span>
                     <span className="uppercase">{target.invoice.paymentMode}</span>
                   </div>
                   <div className="text-[11px] border-b border-dashed border-slate-400 pb-2">
@@ -247,7 +247,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                           : 'GST Tax Invoice / Receipt'}
                       </div>
                       <div className="font-mono font-bold text-base mt-1">{target.invoice.invoiceNo}</div>
-                      <div className="text-slate-500 font-mono">{formatFirestoreDate(target.invoice.createdAt)}</div>
+                      <div className="text-slate-500 font-mono">{formatEventDate(target.invoice.billDate, target.invoice.createdAt)}</div>
                     </div>
                   </div>
 
@@ -412,7 +412,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                   </div>
                   <div className="flex justify-between text-[11px]">
                     <span>Date:</span>
-                    <span>{formatFirestoreDate(target.entry.createdAt)}</span>
+                    <span>{formatEventDate(target.entry.eventDate, target.entry.createdAt)}</span>
                   </div>
                   <div className="border-t border-dashed border-slate-400 pt-2 space-y-1 text-[11px]">
                     <div>Party: {target.entry.partyName}</div>
@@ -456,7 +456,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                           : `${target.entry.entryType} Voucher`}
                       </div>
                       <div className="font-mono font-bold text-base mt-1">{target.entry.voucherNo}</div>
-                      <div className="text-slate-500 font-mono">{formatFirestoreDate(target.entry.createdAt)}</div>
+                      <div className="text-slate-500 font-mono">{formatEventDate(target.entry.eventDate, target.entry.createdAt)}</div>
                     </div>
                   </div>
 
@@ -639,7 +639,11 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                       target.rows.map((row) => (
                         <tr key={row.id}>
                           <td className="px-3 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                            {formatFirestoreDate(row.dateVal)}
+                            {row.invoice
+                              ? formatEventDate(row.invoice.billDate, row.invoice.createdAt)
+                              : row.ledgerEntry
+                              ? formatEventDate(row.ledgerEntry.eventDate, row.ledgerEntry.createdAt)
+                              : formatFirestoreDate(row.dateVal)}
                           </td>
                           <td className="px-3 py-2 font-mono font-semibold text-slate-900 whitespace-nowrap">
                             {row.docNo}

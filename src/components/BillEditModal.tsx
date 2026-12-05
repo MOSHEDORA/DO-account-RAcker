@@ -10,7 +10,9 @@ import type {
   StoreProfile,
   UserRole,
 } from '../types';
-import { formatCurrency } from '../utils/gstAndExport';
+import { formatCurrency, getTodayInputDate, toInputDateValue } from '../utils/gstAndExport';
+import { getInvoiceDependencies } from '../utils/referentialIntegrity';
+import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
 
 interface EditableLine {
   productId: string;
@@ -49,6 +51,9 @@ export const BillEditModal: React.FC<BillEditModalProps> = ({
   onSaved,
 }) => {
   const [invoiceNo, setInvoiceNo] = useState(invoice.invoiceNo);
+  const [billDate, setBillDate] = useState(
+    toInputDateValue(invoice.billDate || invoice.createdAt, getTodayInputDate())
+  );
   const [voucherType, setVoucherType] = useState<Invoice['voucherType']>(invoice.voucherType);
   const [customerId, setCustomerId] = useState<string>(invoice.customerId || 'walkin');
   const [supplyType, setSupplyType] = useState<Invoice['supplyType']>(invoice.supplyType);
@@ -199,6 +204,7 @@ export const BillEditModal: React.FC<BillEditModalProps> = ({
           items: computedLines,
           prescriptionRef,
           alterationNotes,
+          billDate: billDate || getTodayInputDate(),
         },
         catalogProducts: products,
         customers,
@@ -261,13 +267,26 @@ export const BillEditModal: React.FC<BillEditModalProps> = ({
           </div>
 
           <div>
-            <label className="block font-semibold text-slate-700 mb-1">Bill / Invoice No. *</label>
+            <label className="block font-semibold text-slate-700 mb-1">
+              {voucherType === 'purchase' ? 'Purchase Bill No. *' : 'Bill / Invoice No. *'}
+            </label>
             <input
               type="text"
               required
               maxLength={48}
               value={invoiceNo}
               onChange={(e) => setInvoiceNo(e.target.value)}
+              className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+            />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">Bill Date *</label>
+            <input
+              type="date"
+              required
+              value={billDate}
+              onChange={(e) => setBillDate(e.target.value)}
               className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
             />
           </div>
@@ -551,6 +570,7 @@ interface BillDeleteConfirmModalProps {
   store: StoreProfile;
   role: UserRole;
   invoice: Invoice;
+  invoices: Invoice[];
   products: Product[];
   customers: Customer[];
   ledgerEntries: LedgerEntry[];
@@ -562,6 +582,7 @@ export const BillDeleteConfirmModal: React.FC<BillDeleteConfirmModalProps> = ({
   store,
   role,
   invoice,
+  invoices,
   products,
   customers,
   ledgerEntries,
@@ -571,7 +592,18 @@ export const BillDeleteConfirmModal: React.FC<BillDeleteConfirmModalProps> = ({
   const [deleting, setDeleting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const dependencyReport = useMemo(
+    () =>
+      getInvoiceDependencies(
+        invoice,
+        { invoices, customers, products, ledgerEntries },
+        store.currency
+      ),
+    [invoice, invoices, customers, products, ledgerEntries, store.currency]
+  );
+
   const handleConfirm = async () => {
+    if (dependencyReport.blocked) return;
     setDeleting(true);
     setErrorMsg(null);
     try {
@@ -592,62 +624,15 @@ export const BillDeleteConfirmModal: React.FC<BillDeleteConfirmModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-      <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-          <h3 className="text-base font-bold text-slate-900">Delete Bill &amp; Reverse Impact?</h3>
-          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-700">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {errorMsg && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-            {errorMsg}
-          </div>
-        )}
-
-        <div className="text-xs text-slate-600 space-y-2 leading-relaxed">
-          <p>
-            You are about to permanently delete{' '}
-            <strong className="uppercase">{invoice.voucherType.replace('_', ' ')}</strong>{' '}
-            <strong className="font-mono text-slate-900">{invoice.invoiceNo}</strong> for{' '}
-            <strong>{invoice.customerName}</strong> (
-            <strong className="font-mono tabular-nums text-slate-900">
-              {formatCurrency(invoice.grandTotal, store.currency)}
-            </strong>
-            ).
-          </p>
-          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1 text-[11px]">
-            <div>
-              • Stock for {invoice.items.length} line item(s) will be automatically{' '}
-              {invoice.voucherType === 'sales' ? 'added back to' : 'deducted from'} inventory.
-            </div>
-            <div>
-              • Any unpaid pending due or auto-settlement ledger voucher for this bill will be reversed.
-            </div>
-            <div>• Deletion will be recorded in the Security Audit Log.</div>
-          </div>
-        </div>
-
-        <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-xs border border-slate-200 rounded-lg"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={deleting}
-            onClick={() => void handleConfirm()}
-            className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg"
-          >
-            {deleting ? 'Deleting...' : 'Delete Bill'}
-          </button>
-        </div>
-      </div>
-    </div>
+    <ForeignKeyGuardModal
+      title="Delete Bill & Linked Records Check"
+      subtitle={`${invoice.voucherType.replace('_', ' ').toUpperCase()} ${invoice.invoiceNo} · ${invoice.customerName} · ${formatCurrency(invoice.grandTotal, store.currency)}`}
+      report={dependencyReport}
+      confirmLabel="Delete Bill & Reverse Impact"
+      busy={deleting}
+      errorMsg={errorMsg}
+      onConfirm={() => void handleConfirm()}
+      onClose={onClose}
+    />
   );
 };

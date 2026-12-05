@@ -11,6 +11,7 @@ import {
   Settings,
   Shield,
   Sliders,
+  Trash2,
   Upload,
   Webhook,
   X,
@@ -23,6 +24,7 @@ import {
 import { VERTICAL_THEMES, pickAvatarTile } from '../config/verticalThemes';
 import { useTranslations } from '../i18n/translations';
 import {
+  removeStoreMember,
   restoreFromBackupJson,
   saveIntegration,
   saveStoreMember,
@@ -44,16 +46,19 @@ import type {
 } from '../types';
 import {
   exportFullBackupJson,
-  formatFirestoreDate,
+  formatEventDate,
+  getEffectiveDateObj,
   matchesDateRange,
-  toDateObj,
 } from '../utils/gstAndExport';
+import { getMemberDependencies } from '../utils/referentialIntegrity';
+import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
 
 interface AdminSecurityViewProps {
   store: StoreProfile;
   role: UserRole;
   permissions: MemberPermissions;
   lang: LanguageCode;
+  currentUserUid?: string;
   members: StoreMember[];
   auditLogs: AuditLog[];
   integrations: IntegrationConfig[];
@@ -72,6 +77,7 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
   role,
   permissions,
   lang,
+  currentUserUid,
   members,
   auditLogs,
   integrations,
@@ -104,6 +110,41 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
   // Edit existing member permissions modal
   const [editingPermsMember, setEditingPermsMember] = useState<StoreMember | null>(null);
   const [draftPerms, setDraftPerms] = useState<MemberPermissions>(getDefaultPermissions('cashier'));
+
+  // Member delete / revoke foreign-key guard modal
+  const [memberGuardTarget, setMemberGuardTarget] = useState<{
+    member: StoreMember;
+    intent: 'delete' | 'revoke';
+  } | null>(null);
+  const [memberGuardError, setMemberGuardError] = useState<string | null>(null);
+
+  const memberDependencyReport = useMemo(() => {
+    if (!memberGuardTarget) return null;
+    const rawReport = getMemberDependencies(
+      memberGuardTarget.member,
+      { invoices, ledgerEntries, products, customers, integrations, auditLogs },
+      store.currency
+    );
+    if (memberGuardTarget.intent === 'revoke') {
+      // Revoking access preserves foreign-key references, so allow confirmation after showing tagged records
+      return {
+        ...rawReport,
+        blocked: false,
+        blockReason: undefined,
+        groups: rawReport.groups.map((g) => ({ ...g, blocking: false })),
+      };
+    }
+    return rawReport;
+  }, [
+    memberGuardTarget,
+    invoices,
+    ledgerEntries,
+    products,
+    customers,
+    integrations,
+    auditLogs,
+    store.currency,
+  ]);
 
   // Integration form
   const [intName, setIntName] = useState('');
@@ -147,7 +188,7 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
     const q = auditQuery.trim().toLowerCase();
     const list = auditLogs.filter((log) => {
       if (auditRoleFilter !== 'all' && log.actorRole !== auditRoleFilter) return false;
-      if (!matchesDateRange(log.createdAt, auditDateFrom, auditDateTo)) return false;
+      if (!matchesDateRange(getEffectiveDateObj(log.eventDate, log.createdAt), auditDateFrom, auditDateTo)) return false;
       if (q) {
         const hit =
           log.actorName.toLowerCase().includes(q) ||
@@ -161,13 +202,19 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
     return [...list].sort((a, b) => {
       switch (auditSort) {
         case 'date_asc':
-          return (toDateObj(a.createdAt)?.getTime() ?? 0) - (toDateObj(b.createdAt)?.getTime() ?? 0);
+          return (
+            (getEffectiveDateObj(a.eventDate, a.createdAt)?.getTime() ?? 0) -
+            (getEffectiveDateObj(b.eventDate, b.createdAt)?.getTime() ?? 0)
+          );
         case 'actor_asc':
           return a.actorName.localeCompare(b.actorName);
         case 'action_asc':
           return a.action.localeCompare(b.action);
         default:
-          return (toDateObj(b.createdAt)?.getTime() ?? 0) - (toDateObj(a.createdAt)?.getTime() ?? 0);
+          return (
+            (getEffectiveDateObj(b.eventDate, b.createdAt)?.getTime() ?? 0) -
+            (getEffectiveDateObj(a.eventDate, a.createdAt)?.getTime() ?? 0)
+          );
       }
     });
   }, [auditLogs, auditQuery, auditRoleFilter, auditDateFrom, auditDateTo, auditSort]);
@@ -237,6 +284,49 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
       setFeedback(`Updated access permissions for ${m.displayName}`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to update member');
+    }
+  };
+
+  const handleConfirmMemberGuard = async () => {
+    if (!isOwner || !memberGuardTarget) return;
+    setBusy(true);
+    setMemberGuardError(null);
+    setErrorMsg(null);
+    try {
+      if (memberGuardTarget.intent === 'delete') {
+        if (memberDependencyReport?.blocked) return;
+        await removeStoreMember(store.storeId, memberGuardTarget.member, role);
+        setFeedback(`Removed unused team member ${memberGuardTarget.member.displayName}.`);
+      } else {
+        await handleToggleMemberStatus(
+          memberGuardTarget.member,
+          memberGuardTarget.member.role,
+          'revoked'
+        );
+      }
+      setMemberGuardTarget(null);
+    } catch (err) {
+      setMemberGuardError(err instanceof Error ? err.message : 'Unable to update team member');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevokeInsteadOfDelete = async () => {
+    if (!isOwner || !memberGuardTarget) return;
+    setBusy(true);
+    setMemberGuardError(null);
+    try {
+      await handleToggleMemberStatus(
+        memberGuardTarget.member,
+        memberGuardTarget.member.role,
+        'revoked'
+      );
+      setMemberGuardTarget(null);
+    } catch (err) {
+      setMemberGuardError(err instanceof Error ? err.message : 'Unable to revoke member');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -532,17 +622,31 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                void handleToggleMemberStatus(
-                                  m,
-                                  m.role,
-                                  m.status === 'active' ? 'revoked' : 'active'
-                                )
-                              }
+                              onClick={() => {
+                                if (m.status === 'active') {
+                                  setMemberGuardError(null);
+                                  setMemberGuardTarget({ member: m, intent: 'revoke' });
+                                } else {
+                                  void handleToggleMemberStatus(m, m.role, 'active');
+                                }
+                              }}
                               className="px-2.5 py-1 text-xs border border-slate-200 rounded hover:bg-slate-50"
                             >
                               {m.status === 'active' ? 'Revoke' : 'Restore'}
                             </button>
+                            {m.uid !== currentUserUid && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMemberGuardError(null);
+                                  setMemberGuardTarget({ member: m, intent: 'delete' });
+                                }}
+                                className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
+                                title="Inspect Linked Records & Delete Employee"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
@@ -987,7 +1091,7 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
                     return (
                       <tr key={log.id} className="hover:bg-slate-50/70">
                         <td className="px-4 py-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                          {formatFirestoreDate(log.createdAt)}
+                          {formatEventDate(log.eventDate, log.createdAt)}
                         </td>
                         <td className="px-3 py-3">
                           <div className="font-medium text-slate-900">{log.actorName}</div>
@@ -1172,6 +1276,40 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {memberGuardTarget && memberDependencyReport && (
+        <ForeignKeyGuardModal
+          title={
+            memberGuardTarget.intent === 'delete'
+              ? 'Delete Employee & Tagged Records Check'
+              : 'Revoke Employee Access & Tagged Records'
+          }
+          subtitle={`${memberGuardTarget.member.displayName} · ${memberGuardTarget.member.role.toUpperCase()} (${memberGuardTarget.member.email || memberGuardTarget.member.uid})`}
+          report={memberDependencyReport}
+          confirmLabel={
+            memberGuardTarget.intent === 'delete' ? 'Delete Employee' : 'Confirm Revoke Access'
+          }
+          confirmTone={memberGuardTarget.intent === 'revoke' ? 'amber' : 'danger'}
+          busy={busy}
+          errorMsg={memberGuardError}
+          secondaryAction={
+            memberGuardTarget.intent === 'delete' &&
+            memberDependencyReport.blocked &&
+            memberGuardTarget.member.status === 'active'
+              ? {
+                  label: 'Revoke Access Instead',
+                  tone: 'amber',
+                  onClick: () => void handleRevokeInsteadOfDelete(),
+                }
+              : undefined
+          }
+          onConfirm={() => void handleConfirmMemberGuard()}
+          onClose={() => {
+            setMemberGuardError(null);
+            setMemberGuardTarget(null);
+          }}
+        />
       )}
     </div>
   );

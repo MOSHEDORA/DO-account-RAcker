@@ -37,11 +37,22 @@ export function formatCurrency(amount: number, currency = 'INR'): string {
   })}`;
 }
 
+export function getTodayInputDate(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 export function toDateObj(val: unknown): Date | null {
   if (!val) return null;
   if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val;
   if (typeof val === 'string') {
-    const d = new Date(val);
+    const trimmed = val.trim();
+    const d = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? new Date(`${trimmed}T12:00:00`)
+      : new Date(trimmed);
     return Number.isNaN(d.getTime()) ? null : d;
   }
   if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
@@ -49,6 +60,28 @@ export function toDateObj(val: unknown): Date | null {
     return Number.isNaN(d.getTime()) ? null : d;
   }
   return null;
+}
+
+export function toInputDateValue(val: unknown, fallback = ''): string {
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+    return val.trim().slice(0, 10);
+  }
+  const d = toDateObj(val);
+  if (!d) return fallback;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export function getEffectiveDateObj(explicitDate: string | undefined | null, fallbackTimestamp: unknown): Date | null {
+  const fallbackDate = toDateObj(fallbackTimestamp);
+  if (explicitDate && /^\d{4}-\d{2}-\d{2}/.test(explicitDate.trim())) {
+    const dayStr = explicitDate.trim().slice(0, 10);
+    if (fallbackDate && toInputDateValue(fallbackDate) === dayStr) {
+      return fallbackDate;
+    }
+    const parsed = new Date(`${dayStr}T12:00:00`);
+    if (!Number.isNaN(parsed.getTime())) return parsed;
+  }
+  return fallbackDate;
 }
 
 export function matchesDateRange(val: unknown, fromDate: string, toDate: string): boolean {
@@ -69,10 +102,27 @@ export function matchesDateRange(val: unknown, fromDate: string, toDate: string)
 
 export function formatFirestoreDate(val: unknown): string {
   if (!val) return 'Just now';
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) {
+    const d = new Date(`${val.trim()}T12:00:00`);
+    return Number.isNaN(d.getTime()) ? val : d.toLocaleDateString();
+  }
   const d = toDateObj(val);
   if (d) return d.toLocaleString();
   if (typeof val === 'string') return val;
   return 'Synced';
+}
+
+export function formatEventDate(explicitDate: string | undefined | null, fallbackTimestamp: unknown): string {
+  if (explicitDate && /^\d{4}-\d{2}-\d{2}/.test(explicitDate.trim())) {
+    const dayStr = explicitDate.trim().slice(0, 10);
+    const fallbackDate = toDateObj(fallbackTimestamp);
+    if (fallbackDate && toInputDateValue(fallbackDate) === dayStr) {
+      return fallbackDate.toLocaleString();
+    }
+    const parsed = new Date(`${dayStr}T12:00:00`);
+    return Number.isNaN(parsed.getTime()) ? dayStr : parsed.toLocaleDateString();
+  }
+  return formatFirestoreDate(fallbackTimestamp);
 }
 
 export function computeGstReport(invoices: Invoice[]): GstReportSummary {
@@ -223,20 +273,21 @@ export function exportTallyXml(store: StoreProfile, invoices: Invoice[], ledgerE
       .replace(/"/g, '&quot;');
 
   const voucherXml = invoices
-    .map(
-      (inv) => `
+    .map((inv) => {
+      const effDate = toInputDateValue(getEffectiveDateObj(inv.billDate, inv.createdAt), new Date().toISOString().slice(0, 10)).replace(/-/g, '');
+      return `
     <TALLYMESSAGE xmlns:UDF="TallyUDF">
       <VOUCHER VCHTYPE="${inv.voucherType === 'purchase' ? 'Purchase' : 'Sales'}" ACTION="Create">
         <VOUCHERNUMBER>${escapeXml(inv.invoiceNo)}</VOUCHERNUMBER>
         <PARTYLEDGERNAME>${escapeXml(inv.customerName)}</PARTYLEDGERNAME>
-        <EFFECTIVEDATE>${new Date().toISOString().slice(0, 10).replace(/-/g, '')}</EFFECTIVEDATE>
+        <EFFECTIVEDATE>${effDate}</EFFECTIVEDATE>
         <ALLLEDGERENTRIES.LIST>
           <LEDGERNAME>${escapeXml(inv.customerName)}</LEDGERNAME>
           <AMOUNT>${inv.grandTotal.toFixed(2)}</AMOUNT>
         </ALLLEDGERENTRIES.LIST>
       </VOUCHER>
-    </TALLYMESSAGE>`
-    )
+    </TALLYMESSAGE>`;
+    })
     .join('');
 
   const daybookXml = ledgerEntries

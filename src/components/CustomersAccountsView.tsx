@@ -37,11 +37,16 @@ import type {
 import {
   downloadTextFile,
   formatCurrency,
+  formatEventDate,
   formatFirestoreDate,
+  getEffectiveDateObj,
+  getTodayInputDate,
   matchesDateRange,
   toDateObj,
 } from '../utils/gstAndExport';
+import { getCustomerDependencies } from '../utils/referentialIntegrity';
 import { BillDeleteConfirmModal, BillEditModal } from './BillEditModal';
+import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
 import {
   ReceiptPrintModal,
   type PartyTimelineRow,
@@ -156,11 +161,21 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
   const [showPartyModal, setShowPartyModal] = useState(false);
   const [editingParty, setEditingParty] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
+  const [deleteCustomerError, setDeleteCustomerError] = useState<string | null>(null);
   const [showVoucherModal, setShowVoucherModal] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
   const [deletingInvoice, setDeletingInvoice] = useState<Invoice | null>(null);
   const [billFeedback, setBillFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const deletingCustomerReport = useMemo(() => {
+    if (!deletingCustomer) return null;
+    return getCustomerDependencies(
+      deletingCustomer,
+      { invoices, ledgerEntries },
+      store.currency
+    );
+  }, [deletingCustomer, invoices, ledgerEntries, store.currency]);
 
   const [partyForm, setPartyForm] = useState({
     name: '',
@@ -172,6 +187,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     outstandingBalance: 0,
     address: '',
     notes: '',
+    eventDate: getTodayInputDate(),
   });
 
   const [voucherForm, setVoucherForm] = useState({
@@ -182,6 +198,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     amount: 0,
     paymentMode: 'upi' as 'cash' | 'upi' | 'bank' | 'credit',
     narration: '',
+    eventDate: getTodayInputDate(),
   });
 
   const selectedCustomer = useMemo(
@@ -260,7 +277,9 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     const rawRows: RawRow[] = [];
 
     for (const inv of partyInvoices) {
-      const ts = toDateObj(inv.createdAt)?.getTime() ?? 0;
+      const effDate = getEffectiveDateObj(inv.billDate, inv.createdAt);
+      const ts = effDate?.getTime() ?? 0;
+      const rowDateVal = effDate ?? inv.billDate ?? inv.createdAt;
       const itemsText =
         inv.items.length > 0
           ? inv.items.map((it) => `${it.name} × ${it.qty}${it.unit ? ` ${it.unit}` : ''}`).join(', ')
@@ -276,7 +295,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
         rawRows.push({
           id: `inv_${inv.id}`,
           source: 'invoice',
-          dateVal: inv.createdAt,
+          dateVal: rowDateVal,
           timestampMs: ts,
           docNo: inv.invoiceNo,
           categoryLabel: 'Sales Receipt',
@@ -299,7 +318,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
         rawRows.push({
           id: `inv_${inv.id}`,
           source: 'invoice',
-          dateVal: inv.createdAt,
+          dateVal: rowDateVal,
           timestampMs: ts,
           docNo: inv.invoiceNo,
           categoryLabel: 'Purchase Bill',
@@ -318,7 +337,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
         rawRows.push({
           id: `inv_${inv.id}`,
           source: 'invoice',
-          dateVal: inv.createdAt,
+          dateVal: rowDateVal,
           timestampMs: ts,
           docNo: inv.invoiceNo,
           categoryLabel: 'Credit Note / Return',
@@ -336,14 +355,16 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     }
 
     for (const le of partyVouchers) {
-      const ts = toDateObj(le.createdAt)?.getTime() ?? 0;
+      const effDate = getEffectiveDateObj(le.eventDate, le.createdAt);
+      const ts = effDate?.getTime() ?? 0;
+      const rowDateVal = effDate ?? le.eventDate ?? le.createdAt;
       if (le.entryType === 'receipt') {
         cashIn += le.amount;
         cashInCount += 1;
         rawRows.push({
           id: `led_${le.id}`,
           source: 'ledger',
-          dateVal: le.createdAt,
+          dateVal: rowDateVal,
           timestampMs: ts,
           docNo: le.voucherNo,
           categoryLabel: 'Cash Came In (Receipt)',
@@ -363,7 +384,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
         rawRows.push({
           id: `led_${le.id}`,
           source: 'ledger',
-          dateVal: le.createdAt,
+          dateVal: rowDateVal,
           timestampMs: ts,
           docNo: le.voucherNo,
           categoryLabel: le.entryType === 'payment' ? 'Cash Went Out (Payment)' : 'Expense Paid',
@@ -381,7 +402,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
         rawRows.push({
           id: `led_${le.id}`,
           source: 'ledger',
-          dateVal: le.createdAt,
+          dateVal: rowDateVal,
           timestampMs: ts,
           docNo: le.voucherNo,
           categoryLabel: le.entryType === 'wastage' ? 'Wastage Adjustment' : 'Journal Entry',
@@ -585,7 +606,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
       if (invStatusFilter === 'unpaid' && inv.paymentStatus === 'paid') return false;
       if (invModeFilter !== 'all' && inv.paymentMode !== invModeFilter) return false;
 
-      if (!matchesDateRange(inv.createdAt, accDateFrom, accDateTo)) return false;
+      if (!matchesDateRange(getEffectiveDateObj(inv.billDate, inv.createdAt), accDateFrom, accDateTo)) return false;
 
       if (minAmt !== null && Number.isFinite(minAmt) && inv.grandTotal < minAmt) return false;
       if (maxAmt !== null && Number.isFinite(maxAmt) && inv.grandTotal > maxAmt) return false;
@@ -625,8 +646,8 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     return [...list].sort((a, b) => {
       switch (invSortField) {
         case 'createdAt': {
-          const ta = toDateObj(a.createdAt)?.getTime() ?? 0;
-          const tb = toDateObj(b.createdAt)?.getTime() ?? 0;
+          const ta = getEffectiveDateObj(a.billDate, a.createdAt)?.getTime() ?? 0;
+          const tb = getEffectiveDateObj(b.billDate, b.createdAt)?.getTime() ?? 0;
           return (ta - tb) * mult;
         }
         case 'invoiceNo':
@@ -667,7 +688,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     const list = ledgerEntries.filter((le) => {
       if (dayEntryTypeFilter !== 'all' && le.entryType !== dayEntryTypeFilter) return false;
       if (dayModeFilter !== 'all' && le.paymentMode !== dayModeFilter) return false;
-      if (!matchesDateRange(le.createdAt, accDateFrom, accDateTo)) return false;
+      if (!matchesDateRange(getEffectiveDateObj(le.eventDate, le.createdAt), accDateFrom, accDateTo)) return false;
       if (minAmt !== null && Number.isFinite(minAmt) && le.amount < minAmt) return false;
       if (maxAmt !== null && Number.isFinite(maxAmt) && le.amount > maxAmt) return false;
       if (
@@ -689,8 +710,8 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     return [...list].sort((a, b) => {
       switch (daySortField) {
         case 'createdAt': {
-          const ta = toDateObj(a.createdAt)?.getTime() ?? 0;
-          const tb = toDateObj(b.createdAt)?.getTime() ?? 0;
+          const ta = getEffectiveDateObj(a.eventDate, a.createdAt)?.getTime() ?? 0;
+          const tb = getEffectiveDateObj(b.eventDate, b.createdAt)?.getTime() ?? 0;
           return (ta - tb) * mult;
         }
         case 'voucherNo':
@@ -741,6 +762,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
       outstandingBalance: 0,
       address: '',
       notes: '',
+      eventDate: getTodayInputDate(),
     });
     setShowPartyModal(true);
   };
@@ -757,6 +779,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
       outstandingBalance: c.outstandingBalance,
       address: c.address,
       notes: c.notes,
+      eventDate: getTodayInputDate(),
     });
     setShowPartyModal(true);
   };
@@ -770,6 +793,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
       amount: 0,
       paymentMode: 'upi',
       narration: '',
+      eventDate: getTodayInputDate(),
     });
     setShowVoucherModal(true);
   };
@@ -778,7 +802,8 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     e.preventDefault();
     setSaving(true);
     try {
-      await saveCustomer(store.storeId, partyForm, role, editingParty?.id);
+      const { eventDate, ...customerPayload } = partyForm;
+      await saveCustomer(store.storeId, customerPayload, role, editingParty?.id, eventDate);
       setShowPartyModal(false);
     } finally {
       setSaving(false);
@@ -793,7 +818,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
       await addLedgerEntry(
         store.storeId,
         {
-          voucherNo: voucherForm.voucherNo,
+          voucherNo: voucherForm.voucherNo.trim() || `VCH-${Date.now().toString().slice(-4)}`,
           entryType: voucherForm.entryType,
           accountHead: voucherForm.accountHead,
           partyId: party?.id ?? 'general',
@@ -801,6 +826,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
           amount: voucherForm.amount,
           paymentMode: voucherForm.paymentMode,
           narration: voucherForm.narration,
+          eventDate: voucherForm.eventDate || getTodayInputDate(),
         },
         role,
         party
@@ -932,6 +958,29 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
           </button>
         </div>
         <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Voucher / Ref No. *</label>
+              <input
+                type="text"
+                required
+                maxLength={48}
+                value={voucherForm.voucherNo}
+                onChange={(e) => setVoucherForm({ ...voucherForm, voucherNo: e.target.value })}
+                className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Voucher Date *</label>
+              <input
+                type="date"
+                required
+                value={voucherForm.eventDate}
+                onChange={(e) => setVoucherForm({ ...voucherForm, eventDate: e.target.value })}
+                className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+              />
+            </div>
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Voucher Type</label>
@@ -1170,6 +1219,15 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
               className="w-full px-3 py-2 border border-slate-200 rounded-lg"
             />
           </div>
+          <div className="sm:col-span-2">
+            <label className="block font-semibold text-slate-700 mb-1">Entry / Event Date</label>
+            <input
+              type="date"
+              value={partyForm.eventDate}
+              onChange={(e) => setPartyForm({ ...partyForm, eventDate: e.target.value })}
+              className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+            />
+          </div>
         </div>
         <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
           <button
@@ -1212,6 +1270,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
           store={store}
           role={role}
           invoice={deletingInvoice}
+          invoices={invoices}
           products={products}
           customers={customers}
           ledgerEntries={ledgerEntries}
@@ -1221,42 +1280,33 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
           }
         />
       )}
-      {deletingCustomer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
-            <h3 className="text-base font-bold text-slate-900">Delete Party Ledger?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Remove <strong>{deletingCustomer.name}</strong> from the Party Master List? Existing
-              historical invoices will keep the party name for tax audit records.
-            </p>
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setDeletingCustomer(null)}
-                className="px-4 py-2 text-xs border border-slate-200 rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={async () => {
-                  setSaving(true);
-                  try {
-                    await removeCustomer(store.storeId, deletingCustomer, role);
-                    if (selectedCustomerId === deletingCustomer.id) setSelectedCustomerId('');
-                    setDeletingCustomer(null);
-                  } finally {
-                    setSaving(false);
-                  }
-                }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
-              >
-                {saving ? 'Deleting...' : 'Delete Party'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {deletingCustomer && deletingCustomerReport && (
+        <ForeignKeyGuardModal
+          title="Delete Party Ledger & Linked Records Check"
+          subtitle={`${deletingCustomer.name} · ${deletingCustomer.ledgerType.toUpperCase()}${deletingCustomer.phone ? ` · ${deletingCustomer.phone}` : ''}`}
+          report={deletingCustomerReport}
+          confirmLabel="Delete Party Ledger"
+          busy={saving}
+          errorMsg={deleteCustomerError}
+          onConfirm={async () => {
+            if (deletingCustomerReport.blocked) return;
+            setSaving(true);
+            setDeleteCustomerError(null);
+            try {
+              await removeCustomer(store.storeId, deletingCustomer, role);
+              if (selectedCustomerId === deletingCustomer.id) setSelectedCustomerId('');
+              setDeletingCustomer(null);
+            } catch (err) {
+              setDeleteCustomerError(err instanceof Error ? err.message : 'Unable to delete party');
+            } finally {
+              setSaving(false);
+            }
+          }}
+          onClose={() => {
+            setDeleteCustomerError(null);
+            setDeletingCustomer(null);
+          }}
+        />
       )}
     </>
   );
@@ -1661,7 +1711,11 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                   rows.map((row) => (
                     <tr key={row.id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                        {formatFirestoreDate(row.dateVal)}
+                        {row.invoice
+                          ? formatEventDate(row.invoice.billDate, row.invoice.createdAt)
+                          : row.ledgerEntry
+                          ? formatEventDate(row.ledgerEntry.eventDate, row.ledgerEntry.createdAt)
+                          : formatFirestoreDate(row.dateVal)}
                       </td>
                       <td className="px-3 py-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
                         {row.docNo}
@@ -1726,7 +1780,8 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                                   store.storeId,
                                   row.invoice!,
                                   role,
-                                  selectedCustomer
+                                  selectedCustomer,
+                                  getTodayInputDate()
                                 )
                               }
                               className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md"
@@ -2096,9 +2151,12 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setDeletingCustomer(c)}
+                                onClick={() => {
+                                  setDeleteCustomerError(null);
+                                  setDeletingCustomer(c);
+                                }}
                                 className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
-                                title="Delete Party"
+                                title="Inspect Linked Records & Delete Party"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -2553,7 +2611,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                           {inv.invoiceNo}
                         </div>
                         <div className="text-[11px] text-slate-400">
-                          {formatFirestoreDate(inv.createdAt)}
+                          {formatEventDate(inv.billDate, inv.createdAt)}
                         </div>
                       </td>
                       <td className="px-3 py-3">
@@ -2584,7 +2642,13 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                void markInvoicePaid(store.storeId, inv, role, linkedCust)
+                                void markInvoicePaid(
+                                  store.storeId,
+                                  inv,
+                                  role,
+                                  linkedCust,
+                                  getTodayInputDate()
+                                )
                               }
                               className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md"
                             >
@@ -2695,7 +2759,7 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                       <td className="px-4 py-3 font-mono font-medium text-slate-900">
                         <div>{le.voucherNo}</div>
                         <div className="text-[10px] text-slate-400 font-sans">
-                          {formatFirestoreDate(le.createdAt)}
+                          {formatEventDate(le.eventDate, le.createdAt)}
                         </div>
                       </td>
                       <td className="px-3 py-3 capitalize font-medium text-slate-700">

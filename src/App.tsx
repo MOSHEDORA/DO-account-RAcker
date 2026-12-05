@@ -713,6 +713,9 @@ function MainWorkspace() {
               permissions={activePermissions}
               lang={lang}
               products={products}
+              customers={customers}
+              invoices={invoices}
+              integrations={integrations}
             />
           )}
 
@@ -750,6 +753,7 @@ function MainWorkspace() {
               role={activeRole}
               permissions={activePermissions}
               lang={lang}
+              currentUserUid={user.uid}
               members={members}
               auditLogs={auditLogs}
               integrations={integrations}

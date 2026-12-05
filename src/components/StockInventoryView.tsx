@@ -12,6 +12,7 @@ import {
   PackageX,
   Plus,
   Printer,
+  ReceiptText,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -22,8 +23,27 @@ import { VERTICAL_THEMES } from '../config/verticalThemes';
 import { VERTICAL_CONFIGS } from '../config/verticals';
 import { useTranslations } from '../i18n/translations';
 import { adjustProductStockAtomic, removeProduct, saveProduct } from '../services/firestoreService';
-import type { LanguageCode, MemberPermissions, Product, StoreProfile, UserRole } from '../types';
-import { downloadTextFile, formatCurrency, matchesDateRange, toDateObj } from '../utils/gstAndExport';
+import type {
+  Customer,
+  IntegrationConfig,
+  Invoice,
+  LanguageCode,
+  MemberPermissions,
+  Product,
+  StoreProfile,
+  UserRole,
+} from '../types';
+import {
+  downloadTextFile,
+  formatCurrency,
+  getEffectiveDateObj,
+  getTodayInputDate,
+  matchesDateRange,
+  toInputDateValue,
+} from '../utils/gstAndExport';
+import { getProductDependencies } from '../utils/referentialIntegrity';
+import { BillWisePurchaseModal } from './BillWisePurchaseModal';
+import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
 
 interface StockInventoryViewProps {
   store: StoreProfile;
@@ -31,6 +51,9 @@ interface StockInventoryViewProps {
   permissions: MemberPermissions;
   lang: LanguageCode;
   products: Product[];
+  customers: Customer[];
+  invoices: Invoice[];
+  integrations: IntegrationConfig[];
 }
 
 type StockSortField = 'name' | 'sku' | 'stockQty' | 'sellingPrice' | 'purchasePrice' | 'gstRate' | 'expiryDate' | 'updatedAt';
@@ -51,12 +74,16 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   permissions,
   lang,
   products,
+  customers,
+  invoices,
+  integrations,
 }) => {
   const t = useTranslations(lang);
   const vertical = VERTICAL_CONFIGS[store.businessType];
   const theme = VERTICAL_THEMES[store.businessType];
   const canManageProducts = permissions.manageProducts;
   const canAdjustStock = permissions.adjustStock;
+  const canCreateBills = permissions.createBills;
 
   const [query, setQuery] = useState('');
   const [numberFilter, setNumberFilter] = useState('');
@@ -79,14 +106,23 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   const [labelItem, setLabelItem] = useState<Product | null>(null);
   const [saving, setSaving] = useState(false);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const deletingProductReport = useMemo(() => {
+    if (!deletingProduct) return null;
+    return getProductDependencies(deletingProduct, { invoices }, store.currency);
+  }, [deletingProduct, invoices, store.currency]);
 
   // Stock Adjustment Modal State
   const [showAdjustModal, setShowAdjustModal] = useState(false);
+  const [showBillWiseModal, setShowBillWiseModal] = useState(false);
   const [adjustProductId, setAdjustProductId] = useState('');
   const [adjustType, setAdjustType] = useState<'add' | 'subtract' | 'set'>('add');
   const [adjustQty, setAdjustQty] = useState<number>(1);
   const [adjustReason, setAdjustReason] = useState<string>(ADJUSTMENT_REASONS[0]);
   const [adjustNotes, setAdjustNotes] = useState('');
+  const [adjustEventDate, setAdjustEventDate] = useState<string>(getTodayInputDate());
+  const [adjustVoucherNo, setAdjustVoucherNo] = useState<string>('');
   const [recordWastageLedger, setRecordWastageLedger] = useState(false);
   const [adjustError, setAdjustError] = useState<string | null>(null);
   const [adjustFeedback, setAdjustFeedback] = useState<string | null>(null);
@@ -108,6 +144,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
     expiryDate: '',
     brandOrSalt: '',
     variantSpec: '',
+    eventDate: getTodayInputDate(),
   });
 
   const openNewModal = () => {
@@ -130,6 +167,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
       expiryDate: '',
       brandOrSalt: '',
       variantSpec: '',
+      eventDate: getTodayInputDate(),
     });
     setShowModal(true);
   };
@@ -153,6 +191,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
       expiryDate: p.expiryDate,
       brandOrSalt: p.brandOrSalt,
       variantSpec: p.variantSpec,
+      eventDate: toInputDateValue(p.eventDate || p.updatedAt, getTodayInputDate()),
     });
     setShowModal(true);
   };
@@ -240,7 +279,10 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
       if (maxQVal !== null && Number.isFinite(maxQVal) && p.stockQty > maxQVal) return false;
 
       if (dateFrom || dateTo) {
-        const targetDate = vertical.showExpiry && p.expiryDate ? p.expiryDate : p.updatedAt;
+        const targetDate =
+          vertical.showExpiry && p.expiryDate
+            ? p.expiryDate
+            : getEffectiveDateObj(p.eventDate, p.updatedAt);
         if (!matchesDateRange(targetDate, dateFrom, dateTo)) return false;
       }
 
@@ -288,8 +330,8 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
           return (da - db) * mult;
         }
         case 'updatedAt': {
-          const ua = toDateObj(a.updatedAt)?.getTime() ?? 0;
-          const ub = toDateObj(b.updatedAt)?.getTime() ?? 0;
+          const ua = getEffectiveDateObj(a.eventDate, a.updatedAt)?.getTime() ?? 0;
+          const ub = getEffectiveDateObj(b.eventDate, b.updatedAt)?.getTime() ?? 0;
           return (ua - ub) * mult;
         }
         default:
@@ -322,6 +364,8 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
     setAdjustQty(1);
     setAdjustReason(ADJUSTMENT_REASONS[0]);
     setAdjustNotes('');
+    setAdjustEventDate(getTodayInputDate());
+    setAdjustVoucherNo(`ADJ-${Date.now().toString().slice(-4)}`);
     setRecordWastageLedger(chosen.purchasePrice > 0);
     setAdjustError(null);
     setShowAdjustModal(true);
@@ -358,9 +402,11 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
         notes: adjustNotes,
         recordWastageLedger,
         actorRole: role,
+        eventDate: adjustEventDate,
+        voucherNo: adjustVoucherNo,
       });
       setAdjustFeedback(
-        `Stock updated for "${adjustProduct.name}": ${adjustProduct.stockQty} -> ${updatedQty} ${adjustProduct.unit}.`
+        `Stock updated for "${adjustProduct.name}" (${adjustEventDate}): ${adjustProduct.stockQty} -> ${updatedQty} ${adjustProduct.unit}.`
       );
       setShowAdjustModal(false);
     } catch (err) {
@@ -383,11 +429,14 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   };
 
   const handleConfirmDeleteProduct = async () => {
-    if (!canManageProducts || !deletingProduct) return;
+    if (!canManageProducts || !deletingProduct || deletingProductReport?.blocked) return;
     setSaving(true);
+    setDeleteError(null);
     try {
       await removeProduct(store.storeId, deletingProduct, role);
       setDeletingProduct(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : 'Unable to delete item');
     } finally {
       setSaving(false);
     }
@@ -558,6 +607,16 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               Adjust Stock
             </button>
           )}
+          {canCreateBills && (
+            <button
+              type="button"
+              onClick={() => setShowBillWiseModal(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap shrink-0"
+            >
+              <ReceiptText className="w-3.5 h-3.5" />
+              Add Bill-Wise (Stock In)
+            </button>
+          )}
           {canManageProducts && (
             <button
               type="button"
@@ -565,7 +624,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 ${theme.primaryBtn}`}
             >
               <Plus className="w-3.5 h-3.5" />
-              {t.addProduct}
+              {t.addProduct} (Stock-wise)
             </button>
           )}
         </div>
@@ -847,7 +906,10 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => setDeletingProduct(p)}
+                              onClick={() => {
+                                setDeleteError(null);
+                                setDeletingProduct(p);
+                              }}
                               className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
                               title="Delete Item"
                             >
@@ -1049,6 +1111,15 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   />
                 </div>
               )}
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Stock / Entry Date</label>
+                <input
+                  type="date"
+                  value={form.eventDate}
+                  onChange={(e) => setForm({ ...form, eventDate: e.target.value })}
+                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
             </div>
 
             <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
@@ -1227,6 +1298,30 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                 />
               </div>
 
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Adjustment Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={adjustEventDate}
+                    onChange={(e) => setAdjustEventDate(e.target.value)}
+                    className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Adjustment Ref / Voucher #</label>
+                  <input
+                    type="text"
+                    maxLength={48}
+                    value={adjustVoucherNo}
+                    onChange={(e) => setAdjustVoucherNo(e.target.value)}
+                    placeholder="ADJ-1001"
+                    className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+
               {adjustProduct.purchasePrice > 0 && adjustPreview.delta !== 0 && (
                 <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
                   <input
@@ -1271,37 +1366,21 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
         </div>
       )}
 
-      {/* Confirm Product Delete Modal */}
-      {deletingProduct && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
-            <h3 className="text-base font-bold text-slate-900">Delete Inventory Item?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Remove <strong>{deletingProduct.name}</strong> ({deletingProduct.sku}) with current stock{' '}
-              <span className="font-mono font-semibold">
-                {deletingProduct.stockQty} {deletingProduct.unit}
-              </span>{' '}
-              from the catalog? Past invoices will remain intact.
-            </p>
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setDeletingProduct(null)}
-                className="px-4 py-2 text-xs border border-slate-200 rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleConfirmDeleteProduct()}
-                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
-              >
-                {saving ? 'Deleting...' : 'Delete Item'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Confirm Product Delete Modal with Foreign Key Check */}
+      {deletingProduct && deletingProductReport && (
+        <ForeignKeyGuardModal
+          title="Delete Inventory Item & Linked Records Check"
+          subtitle={`${deletingProduct.name} (${deletingProduct.sku || 'No SKU'}) · Stock: ${deletingProduct.stockQty} ${deletingProduct.unit}`}
+          report={deletingProductReport}
+          confirmLabel="Delete Inventory Item"
+          busy={saving}
+          errorMsg={deleteError}
+          onConfirm={() => void handleConfirmDeleteProduct()}
+          onClose={() => {
+            setDeleteError(null);
+            setDeletingProduct(null);
+          }}
+        />
       )}
 
       {/* Printable Barcode Sticker Modal */}
@@ -1338,6 +1417,24 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
             </button>
           </div>
         </div>
+      )}
+      {/* Bill-Wise Purchase Inward Modal */}
+      {showBillWiseModal && (
+        <BillWisePurchaseModal
+          store={store}
+          role={role}
+          permissions={permissions}
+          products={products}
+          customers={customers}
+          invoices={invoices}
+          integrations={integrations}
+          onClose={() => setShowBillWiseModal(false)}
+          onSaved={({ invoiceNo, billDate, newSkuCount, updatedSkuCount }) =>
+            setAdjustFeedback(
+              `Purchase Bill ${invoiceNo} (${billDate}) saved: ${updatedSkuCount} existing item(s) updated and ${newSkuCount} new item(s) added to stock.`
+            )
+          }
+        />
       )}
     </div>
   );
