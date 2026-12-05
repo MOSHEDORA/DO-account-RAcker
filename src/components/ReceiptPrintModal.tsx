@@ -71,6 +71,12 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
     return `${formatCurrency(Math.abs(val), store.currency)} ${val > 0 ? 'Dr (Receivable)' : 'Cr (Payable)'}`;
   };
 
+  const isStockAdjustmentVoucher =
+    target.kind === 'voucher' &&
+    (target.entry.accountHead.toLowerCase().includes('stock adjustment') ||
+      target.entry.accountHead.toLowerCase().includes('inventory adjustment') ||
+      target.entry.entryType === 'wastage');
+
   return (
     <div className="print-modal-container fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-6 overflow-y-auto">
       <div
@@ -89,7 +95,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
               {target.kind === 'invoice'
                 ? `Invoice Receipt · ${target.invoice.invoiceNo}`
                 : target.kind === 'voucher'
-                ? `Cash / Payment Receipt · ${target.entry.voucherNo}`
+                ? `${isStockAdjustmentVoucher ? 'Stock Adjustment Invoice' : 'Cash / Payment Receipt'} · ${target.entry.voucherNo}`
                 : `Account Statement · ${target.customer.name}`}
             </span>
             {target.kind !== 'statement' && (
@@ -390,7 +396,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
             </div>
           )}
 
-          {/* 2. CASH / BANK RECEIPT OR PAYMENT VOUCHER */}
+          {/* 2. CASH / BANK RECEIPT, PAYMENT VOUCHER, OR STOCK ADJUSTMENT INVOICE */}
           {target.kind === 'voucher' && (
             <div className="space-y-4">
               {paperFormat === 'thermal' ? (
@@ -399,7 +405,9 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                     <div className="font-bold text-sm uppercase">{store.name}</div>
                     {store.phone && <div className="text-[11px]">Ph: {store.phone}</div>}
                     <div className="text-[11px] font-bold mt-1">
-                      {target.entry.entryType === 'receipt'
+                      {isStockAdjustmentVoucher
+                        ? 'STOCK ADJUSTMENT INVOICE'
+                        : target.entry.entryType === 'receipt'
                         ? 'CASH / BANK RECEIPT (MONEY IN)'
                         : target.entry.entryType === 'payment' || target.entry.entryType === 'expense'
                         ? 'PAYMENT VOUCHER (MONEY OUT)'
@@ -407,7 +415,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                     </div>
                   </div>
                   <div className="flex justify-between text-[11px]">
-                    <span>Voucher #:</span>
+                    <span>{isStockAdjustmentVoucher ? 'Adj. Invoice #:' : 'Voucher #:'}</span>
                     <span className="font-bold">{target.entry.voucherNo}</span>
                   </div>
                   <div className="flex justify-between text-[11px]">
@@ -415,24 +423,35 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                     <span>{formatEventDate(target.entry.eventDate, target.entry.createdAt)}</span>
                   </div>
                   <div className="border-t border-dashed border-slate-400 pt-2 space-y-1 text-[11px]">
-                    <div>Party: {target.entry.partyName}</div>
+                    <div>
+                      {isStockAdjustmentVoucher ? 'Item / SKU: ' : 'Party: '}
+                      {target.entry.partyName}
+                    </div>
                     {target.customer?.phone && <div>Phone: {target.customer.phone}</div>}
                     <div>Account: {target.entry.accountHead}</div>
-                    <div>Mode: {target.entry.paymentMode.toUpperCase()}</div>
-                    {target.entry.narration && <div>Note: {target.entry.narration}</div>}
+                    {!isStockAdjustmentVoucher && <div>Mode: {target.entry.paymentMode.toUpperCase()}</div>}
+                    {target.entry.narration && (
+                      <div>{isStockAdjustmentVoucher ? 'Details: ' : 'Note: '}{target.entry.narration}</div>
+                    )}
                   </div>
                   <div className="border-y border-dashed border-slate-400 py-2 flex justify-between font-bold text-sm">
-                    <span>{target.entry.entryType === 'receipt' ? 'RECEIVED AMOUNT' : 'PAID AMOUNT'}</span>
+                    <span>
+                      {isStockAdjustmentVoucher
+                        ? 'COST IMPACT'
+                        : target.entry.entryType === 'receipt'
+                        ? 'RECEIVED AMOUNT'
+                        : 'PAID AMOUNT'}
+                    </span>
                     <span className="tabular-nums">{formatCurrency(target.entry.amount, store.currency)}</span>
                   </div>
-                  {target.customer && (
+                  {!isStockAdjustmentVoucher && target.customer && (
                     <div className="flex justify-between text-[11px]">
                       <span>Current Pending Due:</span>
                       <span className="font-bold tabular-nums">{formatBalanceText(target.customer.outstandingBalance)}</span>
                     </div>
                   )}
                   <div className="pt-4 flex justify-between text-[10px]">
-                    <span>Receiver Sign</span>
+                    <span>{isStockAdjustmentVoucher ? 'Checked By' : 'Receiver Sign'}</span>
                     <span>Authorised Sign</span>
                   </div>
                 </div>
@@ -449,7 +468,9 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                     </div>
                     <div className="text-right">
                       <div className="text-sm font-bold uppercase tracking-wide text-teal-800">
-                        {target.entry.entryType === 'receipt'
+                        {isStockAdjustmentVoucher
+                          ? 'Stock Adjustment Invoice / Voucher'
+                          : target.entry.entryType === 'receipt'
                           ? 'Cash / Bank Receipt (Money Received)'
                           : target.entry.entryType === 'payment' || target.entry.entryType === 'expense'
                           ? 'Payment Voucher (Money Paid Out)'
@@ -463,7 +484,11 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                   <div className="grid sm:grid-cols-2 gap-4 bg-slate-50 border border-slate-200 rounded-lg p-4">
                     <div className="space-y-1">
                       <div className="text-[11px] font-semibold uppercase text-slate-500">
-                        {target.entry.entryType === 'receipt' ? 'Received From' : 'Paid To / Party'}
+                        {isStockAdjustmentVoucher
+                          ? 'Item / SKU Adjusted'
+                          : target.entry.entryType === 'receipt'
+                          ? 'Received From'
+                          : 'Paid To / Party'}
                       </div>
                       <div className="text-sm font-bold text-slate-900">{target.entry.partyName}</div>
                       {target.customer?.phone && <div className="font-mono text-slate-600">Phone: {target.customer.phone}</div>}
@@ -471,14 +496,23 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                       {target.customer?.address && <div className="text-slate-600">{target.customer.address}</div>}
                     </div>
                     <div className="space-y-1 sm:text-right">
-                      <div className="text-[11px] font-semibold uppercase text-slate-500">Voucher Details</div>
+                      <div className="text-[11px] font-semibold uppercase text-slate-500">
+                        {isStockAdjustmentVoucher ? 'Adjustment Reference' : 'Voucher Details'}
+                      </div>
                       <div>
                         Account Head: <strong>{target.entry.accountHead}</strong>
                       </div>
                       <div>
-                        Payment Mode: <strong className="font-mono uppercase">{target.entry.paymentMode}</strong>
+                        {isStockAdjustmentVoucher ? 'Classification' : 'Payment Mode'}:{' '}
+                        <strong className="font-mono uppercase">
+                          {isStockAdjustmentVoucher
+                            ? target.entry.entryType === 'wastage'
+                              ? 'Wastage / Write-off'
+                              : 'Inventory Audit'
+                            : target.entry.paymentMode}
+                        </strong>
                       </div>
-                      {target.customer && (
+                      {!isStockAdjustmentVoucher && target.customer && (
                         <div>
                           Current Pending Due:{' '}
                           <strong className="font-mono tabular-nums">{formatBalanceText(target.customer.outstandingBalance)}</strong>
@@ -488,8 +522,10 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                   </div>
 
                   <div className="border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <div className="text-[11px] font-semibold uppercase text-slate-500">Narration / Purpose</div>
+                    <div className="max-w-lg">
+                      <div className="text-[11px] font-semibold uppercase text-slate-500">
+                        {isStockAdjustmentVoucher ? 'Adjustment Qty & Reason' : 'Narration / Purpose'}
+                      </div>
                       <div className="text-sm text-slate-800 mt-1">
                         {target.entry.narration ||
                           (target.entry.entryType === 'receipt'
@@ -499,7 +535,11 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                     </div>
                     <div className="text-right">
                       <div className="text-[11px] font-semibold uppercase text-slate-500">
-                        {target.entry.entryType === 'receipt' ? 'Amount Received' : 'Amount Paid'}
+                        {isStockAdjustmentVoucher
+                          ? 'Cost Impact'
+                          : target.entry.entryType === 'receipt'
+                          ? 'Amount Received'
+                          : 'Amount Paid'}
                       </div>
                       <div
                         className={`text-2xl font-bold font-mono tabular-nums mt-0.5 ${
@@ -512,7 +552,7 @@ export const ReceiptPrintModal: React.FC<ReceiptPrintModalProps> = ({ store, tar
                   </div>
 
                   <div className="flex justify-between pt-8 text-slate-700 font-semibold border-t border-slate-200">
-                    <div>Party / Receiver Signature</div>
+                    <div>{isStockAdjustmentVoucher ? 'Stock Auditor / Checked By' : 'Party / Receiver Signature'}</div>
                     <div>For {store.name} (Authorised Signatory)</div>
                   </div>
                 </div>

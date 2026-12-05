@@ -379,7 +379,7 @@ export async function adjustProductStockAtomic(params: {
   actorRole: UserRole;
   eventDate?: string;
   voucherNo?: string;
-}): Promise<number> {
+}): Promise<{ nextQty: number; voucherNo: string; entryId: string }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required');
 
@@ -395,10 +395,20 @@ export async function adjustProductStockAtomic(params: {
   }
 
   const delta = Number((nextQty - product.stockQty).toFixed(3));
+  if (delta === 0) {
+    throw new Error('Net stock change is 0. Update the quantity before issuing a Stock Adjustment Invoice.');
+  }
+
   const cleanReason = clampStr(reason || 'Stock Audit Adjustment', 80);
   const cleanNotes = clampStr(notes, 160);
   const cleanEventDate = clampStr(eventDate, 24);
-  const cleanVoucherNo = clampStr(voucherNo, 48) || `ADJ-${Date.now().toString().slice(-6)}`;
+  const cleanVoucherNo = clampStr(voucherNo, 48) || `ADJ-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`;
+  const entryId = makeSafeId('led');
+  const isReduction = delta < 0;
+  const trackedCostAmount =
+    recordWastageLedger && product.purchasePrice > 0
+      ? Number((Math.abs(delta) * product.purchasePrice).toFixed(2))
+      : 0;
 
   try {
     const batch = writeBatch(db);
@@ -408,28 +418,23 @@ export async function adjustProductStockAtomic(params: {
       updatedAt: serverTimestamp(),
     });
 
-    if (recordWastageLedger && delta !== 0 && product.purchasePrice > 0) {
-      const entryId = makeSafeId('led');
-      const isReduction = delta < 0;
-      const lossOrGain = Number((Math.abs(delta) * product.purchasePrice).toFixed(2));
-      batch.set(doc(db, 'stores', storeId, 'ledgerEntries', entryId), {
-        storeId,
-        voucherNo: cleanVoucherNo,
-        entryType: isReduction ? 'wastage' : 'journal',
-        accountHead: 'Inventory Adjustment',
-        partyId: product.id,
-        partyName: clampStr(product.name, 120),
-        amount: lossOrGain,
-        paymentMode: 'credit',
-        narration: clampStr(
-          `Stock ${isReduction ? 'reduction' : 'addition'} (${delta >= 0 ? '+' : ''}${delta} ${product.unit}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}`,
-          240
-        ),
-        ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-      });
-    }
+    batch.set(doc(db, 'stores', storeId, 'ledgerEntries', entryId), {
+      storeId,
+      voucherNo: cleanVoucherNo,
+      entryType: isReduction && recordWastageLedger ? 'wastage' : 'journal',
+      accountHead: 'Stock Adjustment Invoice',
+      partyId: product.id,
+      partyName: clampStr(`${product.name} (${product.sku})`, 120),
+      amount: trackedCostAmount,
+      paymentMode: 'credit',
+      narration: clampStr(
+        `${product.stockQty} -> ${nextQty} ${product.unit} (${delta >= 0 ? '+' : ''}${delta}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}`,
+        240
+      ),
+      ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+    });
 
     batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
       storeId,
@@ -440,7 +445,7 @@ export async function adjustProductStockAtomic(params: {
       entityType: 'product',
       entityId: product.id,
       summary: clampStr(
-        `Adjusted "${product.name}" (${product.sku}): ${product.stockQty} -> ${nextQty} ${product.unit} (${delta >= 0 ? '+' : ''}${delta}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}${cleanEventDate ? ` · Date ${cleanEventDate}` : ''}`,
+        `[${cleanVoucherNo}] Adjusted "${product.name}" (${product.sku}): ${product.stockQty} -> ${nextQty} ${product.unit} (${delta >= 0 ? '+' : ''}${delta}) · ${cleanReason}${cleanNotes ? ` · ${cleanNotes}` : ''}${cleanEventDate ? ` · Date ${cleanEventDate}` : ''}`,
         300
       ),
       ...(cleanEventDate ? { eventDate: cleanEventDate } : {}),
@@ -448,7 +453,7 @@ export async function adjustProductStockAtomic(params: {
     });
 
     await batch.commit();
-    return nextQty;
+    return { nextQty, voucherNo: cleanVoucherNo, entryId };
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}/products/${product.id}`);
   }

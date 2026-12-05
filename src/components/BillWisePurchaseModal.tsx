@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { PackagePlus, Plus, ReceiptText, Search, Trash2, X } from 'lucide-react';
+import { PackagePlus, Plus, ReceiptText, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { VERTICAL_CONFIGS } from '../config/verticals';
 import { createInvoiceAtomic, createProductDraftId } from '../services/firestoreService';
 import type {
@@ -13,6 +13,11 @@ import type {
   UserRole,
 } from '../types';
 import { formatCurrency, getTodayInputDate } from '../utils/gstAndExport';
+import {
+  PurchaseAutoImportModal,
+  type ParsedAutoImportExisting,
+  type ParsedAutoImportNew,
+} from './PurchaseAutoImportModal';
 
 interface BillWisePurchaseModalProps {
   store: StoreProfile;
@@ -82,6 +87,8 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
   const [existingSearch, setExistingSearch] = useState('');
   const [selectedExistingId, setSelectedExistingId] = useState<string>(products[0]?.id ?? '');
   const [rows, setRows] = useState<BillPurchaseRow[]>([]);
+  const [showAutoImportModal, setShowAutoImportModal] = useState(false);
+  const [autoActionNotice, setAutoActionNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -177,6 +184,141 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
 
   const updateRow = (rowKey: string, patch: Partial<BillPurchaseRow>) => {
     setRows((prev) => prev.map((r) => (r.rowKey === rowKey ? { ...r, ...patch } : r)));
+  };
+
+  const lowStockProducts = useMemo(
+    () => products.filter((p) => p.stockQty <= p.minStockLevel),
+    [products]
+  );
+
+  const handleAutoFillLowStock = () => {
+    if (lowStockProducts.length === 0) return;
+    let addedCount = 0;
+    setRows((prev) => {
+      const existingIds = new Set(
+        prev.filter((r) => r.kind === 'existing').map((r) => r.productId)
+      );
+      const appended: BillPurchaseRow[] = [];
+      for (const p of lowStockProducts) {
+        if (existingIds.has(p.id)) continue;
+        const targetStock = p.minStockLevel > 0 ? p.minStockLevel * 2 : 10;
+        const suggestedQty = Math.max(
+          1,
+          Number((targetStock - Math.max(0, p.stockQty)).toFixed(3))
+        );
+        appended.push({
+          rowKey: `low_${p.id}_${Date.now()}_${addedCount}`,
+          kind: 'existing',
+          productId: p.id,
+          name: p.name,
+          sku: p.sku,
+          barcode: p.barcode,
+          category: p.category,
+          unit: p.unit,
+          qty: suggestedQty,
+          unitPrice: p.purchasePrice,
+          sellingPrice: p.sellingPrice,
+          mrp: p.mrp,
+          discountPct: 0,
+          gstRate: p.gstRate,
+          hsnCode: p.hsnCode,
+          minStockLevel: p.minStockLevel,
+          batchNo: p.batchNo,
+          expiryDate: p.expiryDate,
+          brandOrSalt: p.brandOrSalt,
+          variantSpec: p.variantSpec,
+        });
+        addedCount += 1;
+      }
+      return appended.length > 0 ? [...prev, ...appended] : prev;
+    });
+    setAutoActionNotice(
+      addedCount > 0
+        ? `Auto-added ${addedCount} low-stock item(s) with suggested restock quantities.`
+        : 'All low-stock items are already included in this purchase bill.'
+    );
+  };
+
+  const handleApplyAutoImport = ({
+    existingItems,
+    newItems,
+  }: {
+    existingItems: ParsedAutoImportExisting[];
+    newItems: ParsedAutoImportNew[];
+  }) => {
+    setRows((prev) => {
+      const next = [...prev];
+      const stamp = Date.now();
+
+      for (let idx = 0; idx < existingItems.length; idx += 1) {
+        const ex = existingItems[idx];
+        const existingIdx = next.findIndex(
+          (r) => r.kind === 'existing' && r.productId === ex.product.id
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = {
+            ...next[existingIdx],
+            qty: Number((next[existingIdx].qty + ex.qty).toFixed(3)),
+            unitPrice: ex.unitPrice > 0 ? ex.unitPrice : next[existingIdx].unitPrice,
+            gstRate: ex.gstRate,
+          };
+        } else {
+          next.push({
+            rowKey: `imp_ex_${ex.product.id}_${stamp}_${idx}`,
+            kind: 'existing',
+            productId: ex.product.id,
+            name: ex.product.name,
+            sku: ex.product.sku,
+            barcode: ex.product.barcode,
+            category: ex.product.category,
+            unit: ex.product.unit,
+            qty: ex.qty,
+            unitPrice: ex.unitPrice,
+            sellingPrice: ex.product.sellingPrice,
+            mrp: ex.product.mrp,
+            discountPct: 0,
+            gstRate: ex.gstRate,
+            hsnCode: ex.product.hsnCode,
+            minStockLevel: ex.product.minStockLevel,
+            batchNo: ex.product.batchNo,
+            expiryDate: ex.product.expiryDate,
+            brandOrSalt: ex.product.brandOrSalt,
+            variantSpec: ex.product.variantSpec,
+          });
+        }
+      }
+
+      for (const item of newItems) {
+        next.push({
+          rowKey: item.id,
+          kind: 'new',
+          productId: item.id,
+          name: item.name,
+          sku: item.sku,
+          barcode: item.barcode,
+          category: item.category,
+          unit: item.unit,
+          qty: item.qty,
+          unitPrice: item.purchasePrice,
+          sellingPrice: item.sellingPrice,
+          mrp: item.mrp,
+          discountPct: 0,
+          gstRate: item.gstRate,
+          hsnCode: item.hsnCode,
+          minStockLevel: item.minStockLevel,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+          brandOrSalt: item.brandOrSalt,
+          variantSpec: item.variantSpec,
+        });
+      }
+
+      return next;
+    });
+
+    setAutoActionNotice(
+      `Auto-imported ${existingItems.length} existing + ${newItems.length} new item(s) into bill rows.`
+    );
   };
 
   const computedLines: InvoiceLineItem[] = useMemo(() => {
@@ -347,6 +489,7 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
   };
 
   return (
+    <>
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-3 sm:p-6 overflow-y-auto">
       <form
         onSubmit={(e) => void handleSave(e)}
@@ -480,53 +623,87 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
           </div>
 
           {/* Add Existing OR New Stock Items Bar */}
-          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-              <div className="relative flex-1 min-w-[160px] max-w-xs">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={existingSearch}
-                  onChange={(e) => setExistingSearch(e.target.value)}
-                  placeholder="Filter existing stock SKU..."
-                  className="w-full pl-8 pr-2.5 py-2 border border-slate-200 rounded-lg bg-white"
-                />
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                <div className="relative flex-1 min-w-[160px] max-w-xs">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={existingSearch}
+                    onChange={(e) => setExistingSearch(e.target.value)}
+                    placeholder="Filter existing stock SKU..."
+                    className="w-full pl-8 pr-2.5 py-2 border border-slate-200 rounded-lg bg-white"
+                  />
+                </div>
+                <select
+                  value={selectedExistingId}
+                  onChange={(e) => setSelectedExistingId(e.target.value)}
+                  className="flex-1 min-w-[200px] px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  {filteredCatalog.length === 0 ? (
+                    <option value="">No matching stock items</option>
+                  ) : (
+                    filteredCatalog.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.sku}) · Stock: {p.stockQty} {p.unit} · Buy {formatCurrency(p.purchasePrice, store.currency)}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button
+                  type="button"
+                  disabled={filteredCatalog.length === 0}
+                  onClick={addExistingItem}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Existing Item
+                </button>
               </div>
-              <select
-                value={selectedExistingId}
-                onChange={(e) => setSelectedExistingId(e.target.value)}
-                className="flex-1 min-w-[200px] px-3 py-2 border border-slate-200 rounded-lg bg-white"
-              >
-                {filteredCatalog.length === 0 ? (
-                  <option value="">No matching stock items</option>
-                ) : (
-                  filteredCatalog.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.sku}) · Stock: {p.stockQty} {p.unit} · Buy {formatCurrency(p.purchasePrice, store.currency)}
-                    </option>
-                  ))
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={lowStockProducts.length === 0}
+                  onClick={handleAutoFillLowStock}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Auto-Add Low Stock ({lowStockProducts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAutoImportModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Bulk Auto-Import (CSV / Paste)
+                </button>
+                {canManageProducts && (
+                  <button
+                    type="button"
+                    onClick={addNewItemRow}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <PackagePlus className="w-3.5 h-3.5" />
+                    Add New Stock Item Row
+                  </button>
                 )}
-              </select>
-              <button
-                type="button"
-                disabled={filteredCatalog.length === 0}
-                onClick={addExistingItem}
-                className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Add Existing Item
-              </button>
+              </div>
             </div>
 
-            {canManageProducts && (
-              <button
-                type="button"
-                onClick={addNewItemRow}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap shrink-0"
-              >
-                <PackagePlus className="w-3.5 h-3.5" />
-                Add New Stock Item Row
-              </button>
+            {autoActionNotice && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800">
+                <span>{autoActionNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAutoActionNotice(null)}
+                  className="text-emerald-700 hover:text-emerald-900"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             )}
           </div>
 
@@ -872,5 +1049,16 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
         </div>
       </form>
     </div>
+
+    {showAutoImportModal && (
+      <PurchaseAutoImportModal
+        store={store}
+        products={products}
+        canManageProducts={canManageProducts}
+        onClose={() => setShowAutoImportModal(false)}
+        onApply={handleApplyAutoImport}
+      />
+    )}
+    </>
   );
 };

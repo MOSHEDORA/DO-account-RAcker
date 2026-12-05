@@ -8,7 +8,9 @@ import {
   Boxes,
   Download,
   Edit3,
+  FileCheck2,
   IndianRupee,
+  Lock,
   PackageX,
   Plus,
   Printer,
@@ -22,12 +24,20 @@ import {
 import { VERTICAL_THEMES } from '../config/verticalThemes';
 import { VERTICAL_CONFIGS } from '../config/verticals';
 import { useTranslations } from '../i18n/translations';
-import { adjustProductStockAtomic, removeProduct, saveProduct } from '../services/firestoreService';
+import {
+  adjustProductStockAtomic,
+  createInvoiceAtomic,
+  createProductDraftId,
+  removeProduct,
+  saveProduct,
+} from '../services/firestoreService';
 import type {
   Customer,
   IntegrationConfig,
   Invoice,
+  InvoiceLineItem,
   LanguageCode,
+  LedgerEntry,
   MemberPermissions,
   Product,
   StoreProfile,
@@ -36,6 +46,7 @@ import type {
 import {
   downloadTextFile,
   formatCurrency,
+  formatEventDate,
   getEffectiveDateObj,
   getTodayInputDate,
   matchesDateRange,
@@ -44,6 +55,7 @@ import {
 import { getProductDependencies } from '../utils/referentialIntegrity';
 import { BillWisePurchaseModal } from './BillWisePurchaseModal';
 import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
+import { type PrintTarget, ReceiptPrintModal } from './ReceiptPrintModal';
 
 interface StockInventoryViewProps {
   store: StoreProfile;
@@ -53,6 +65,7 @@ interface StockInventoryViewProps {
   products: Product[];
   customers: Customer[];
   invoices: Invoice[];
+  ledgerEntries: LedgerEntry[];
   integrations: IntegrationConfig[];
 }
 
@@ -76,6 +89,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   products,
   customers,
   invoices,
+  ledgerEntries,
   integrations,
 }) => {
   const t = useTranslations(lang);
@@ -84,6 +98,14 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   const canManageProducts = permissions.manageProducts;
   const canAdjustStock = permissions.adjustStock;
   const canCreateBills = permissions.createBills;
+
+  const [viewSection, setViewSection] = useState<'inventory' | 'vouchers'>('inventory');
+  const [voucherSearch, setVoucherSearch] = useState('');
+  const [voucherTypeFilter, setVoucherTypeFilter] = useState<'all' | 'purchase' | 'adjustment'>('all');
+  const [voucherDateFrom, setVoucherDateFrom] = useState('');
+  const [voucherDateTo, setVoucherDateTo] = useState('');
+  const [printTarget, setPrintTarget] = useState<PrintTarget | null>(null);
+  const [lastIssuedPrint, setLastIssuedPrint] = useState<{ label: string; target: PrintTarget } | null>(null);
 
   const [query, setQuery] = useState('');
   const [numberFilter, setNumberFilter] = useState('');
@@ -105,6 +127,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   const [showModal, setShowModal] = useState(false);
   const [labelItem, setLabelItem] = useState<Product | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -113,19 +136,53 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
     return getProductDependencies(deletingProduct, { invoices }, store.currency);
   }, [deletingProduct, invoices, store.currency]);
 
+  // Purchase Bill metadata for Stock-wise New Product Addition (required when stockQty > 0)
+  const [newPurchaseBillNo, setNewPurchaseBillNo] = useState('');
+  const [newPurchaseSupplierId, setNewPurchaseSupplierId] = useState('walkin');
+  const [newPurchaseSupplyType, setNewPurchaseSupplyType] = useState<'intra_state' | 'inter_state'>('intra_state');
+  const [newPurchasePaymentMode, setNewPurchasePaymentMode] = useState<'cash' | 'upi' | 'card' | 'credit'>('upi');
+  const [newPurchaseNotes, setNewPurchaseNotes] = useState('');
+
   // Stock Adjustment Modal State
   const [showAdjustModal, setShowAdjustModal] = useState(false);
   const [showBillWiseModal, setShowBillWiseModal] = useState(false);
   const [adjustProductId, setAdjustProductId] = useState('');
   const [adjustType, setAdjustType] = useState<'add' | 'subtract' | 'set'>('add');
+  const [adjustTrackMode, setAdjustTrackMode] = useState<'adjustment_invoice' | 'purchase_bill'>('adjustment_invoice');
   const [adjustQty, setAdjustQty] = useState<number>(1);
   const [adjustReason, setAdjustReason] = useState<string>(ADJUSTMENT_REASONS[0]);
   const [adjustNotes, setAdjustNotes] = useState('');
   const [adjustEventDate, setAdjustEventDate] = useState<string>(getTodayInputDate());
   const [adjustVoucherNo, setAdjustVoucherNo] = useState<string>('');
+  const [adjustSupplierId, setAdjustSupplierId] = useState<string>('walkin');
+  const [adjustSupplyType, setAdjustSupplyType] = useState<'intra_state' | 'inter_state'>('intra_state');
+  const [adjustPaymentMode, setAdjustPaymentMode] = useState<'cash' | 'upi' | 'card' | 'credit'>('upi');
+  const [adjustUnitRate, setAdjustUnitRate] = useState<number>(0);
   const [recordWastageLedger, setRecordWastageLedger] = useState(false);
   const [adjustError, setAdjustError] = useState<string | null>(null);
   const [adjustFeedback, setAdjustFeedback] = useState<string | null>(null);
+
+  const suggestPurchaseBillNo = () =>
+    `PUR-${new Date().getFullYear()}-${String(invoices.filter((i) => i.voucherType === 'purchase').length + 101).padStart(4, '0')}`;
+
+  const suggestAdjustmentInvoiceNo = () =>
+    `ADJ-${new Date().getFullYear()}-${String(
+      ledgerEntries.filter(
+        (le) =>
+          le.accountHead.toLowerCase().includes('stock adjustment') ||
+          le.accountHead.toLowerCase().includes('inventory adjustment') ||
+          le.entryType === 'wastage'
+      ).length + 101
+    ).padStart(4, '0')}`;
+
+  const sortedSuppliers = useMemo(() => {
+    return [...customers].sort((a, b) => {
+      const aPri = a.ledgerType === 'supplier' ? 0 : a.ledgerType === 'both' ? 1 : 2;
+      const bPri = b.ledgerType === 'supplier' ? 0 : b.ledgerType === 'both' ? 1 : 2;
+      if (aPri !== bPri) return aPri - bPri;
+      return a.name.localeCompare(b.name);
+    });
+  }, [customers]);
 
   const [form, setForm] = useState({
     sku: '',
@@ -149,6 +206,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
 
   const openNewModal = () => {
     setEditing(null);
+    setSaveError(null);
     const code = `${store.businessType.slice(0, 3).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
     setForm({
       sku: code,
@@ -169,11 +227,17 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
       variantSpec: '',
       eventDate: getTodayInputDate(),
     });
+    setNewPurchaseBillNo(suggestPurchaseBillNo());
+    setNewPurchaseSupplierId('walkin');
+    setNewPurchaseSupplyType('intra_state');
+    setNewPurchasePaymentMode('upi');
+    setNewPurchaseNotes('');
     setShowModal(true);
   };
 
   const openEditModal = (p: Product) => {
     setEditing(p);
+    setSaveError(null);
     setForm({
       sku: p.sku,
       barcode: p.barcode,
@@ -356,16 +420,168 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
     vertical.showExpiry,
   ]);
 
+  const computePurchaseBillLine = (params: {
+    productId: string;
+    sku: string;
+    name: string;
+    category: string;
+    hsnCode: string;
+    unit: string;
+    qty: number;
+    unitPrice: number;
+    gstRate: number;
+    batchNo: string;
+    expiryDate: string;
+    supplyType: 'intra_state' | 'inter_state';
+  }): InvoiceLineItem => {
+    const netAmount = Math.max(0, params.qty * params.unitPrice);
+    let taxableAmount = netAmount;
+    let totalTax = 0;
+    if (store.defaultTaxInclusive && params.gstRate > 0) {
+      taxableAmount = netAmount / (1 + params.gstRate / 100);
+      totalTax = netAmount - taxableAmount;
+    } else {
+      totalTax = netAmount * (params.gstRate / 100);
+    }
+    const cgstAmount = params.supplyType === 'intra_state' ? totalTax / 2 : 0;
+    const sgstAmount = params.supplyType === 'intra_state' ? totalTax / 2 : 0;
+    const igstAmount = params.supplyType === 'inter_state' ? totalTax : 0;
+    return {
+      productId: params.productId,
+      sku: params.sku,
+      name: params.name,
+      category: params.category,
+      hsnCode: params.hsnCode,
+      unit: params.unit,
+      qty: params.qty,
+      unitPrice: params.unitPrice,
+      discountPct: 0,
+      gstRate: params.gstRate,
+      taxableAmount: Number(taxableAmount.toFixed(2)),
+      cgstAmount: Number(cgstAmount.toFixed(2)),
+      sgstAmount: Number(sgstAmount.toFixed(2)),
+      igstAmount: Number(igstAmount.toFixed(2)),
+      lineTotal: Number((taxableAmount + totalTax).toFixed(2)),
+      batchNo: params.batchNo,
+      expiryDate: params.expiryDate,
+    };
+  };
+
+  const newProductBillPreview = useMemo(() => {
+    if (editing || form.stockQty <= 0) return null;
+    return computePurchaseBillLine({
+      productId: 'preview',
+      sku: form.sku,
+      name: form.name.trim() || 'New Product',
+      category: form.category,
+      hsnCode: form.hsnCode,
+      unit: form.unit,
+      qty: Math.max(0, form.stockQty),
+      unitPrice: Math.max(0, form.purchasePrice),
+      gstRate: form.gstRate,
+      batchNo: form.batchNo,
+      expiryDate: form.expiryDate,
+      supplyType: newPurchaseSupplyType,
+    });
+  }, [editing, form, newPurchaseSupplyType, store.defaultTaxInclusive]);
+
+  const trackedStockDocuments = useMemo(() => {
+    type TrackedDoc =
+      | {
+          id: string;
+          docKind: 'purchase';
+          docNo: string;
+          dateVal: unknown;
+          title: string;
+          subtitle: string;
+          amount: number;
+          badgeText: string;
+          statusText: string;
+          invoice: Invoice;
+        }
+      | {
+          id: string;
+          docKind: 'adjustment';
+          docNo: string;
+          dateVal: unknown;
+          title: string;
+          subtitle: string;
+          amount: number;
+          badgeText: string;
+          statusText: string;
+          entry: LedgerEntry;
+        };
+
+    const purchaseDocs: TrackedDoc[] = invoices
+      .filter((inv) => inv.voucherType === 'purchase')
+      .map((inv) => ({
+        id: `inv_${inv.id}`,
+        docKind: 'purchase',
+        docNo: inv.invoiceNo,
+        dateVal: getEffectiveDateObj(inv.billDate, inv.createdAt),
+        title: `${inv.customerName} (${inv.items.length} item${inv.items.length === 1 ? '' : 's'})`,
+        subtitle: inv.items.map((it) => `${it.name} × ${it.qty} ${it.unit}`).join(', '),
+        amount: inv.grandTotal,
+        badgeText: 'Purchase Bill',
+        statusText: `${inv.paymentMode.toUpperCase()} · ${inv.paymentStatus.toUpperCase()}`,
+        invoice: inv,
+      }));
+
+    const adjustmentDocs: TrackedDoc[] = ledgerEntries
+      .filter(
+        (le) =>
+          le.accountHead.toLowerCase().includes('stock adjustment') ||
+          le.accountHead.toLowerCase().includes('inventory adjustment') ||
+          le.entryType === 'wastage'
+      )
+      .map((le) => ({
+        id: `led_${le.id}`,
+        docKind: 'adjustment',
+        docNo: le.voucherNo,
+        dateVal: getEffectiveDateObj(le.eventDate, le.createdAt),
+        title: le.partyName || 'Stock Adjustment',
+        subtitle: le.narration,
+        amount: le.amount,
+        badgeText: le.entryType === 'wastage' ? 'Wastage Invoice' : 'Stock Adjustment Invoice',
+        statusText: le.entryType === 'wastage' ? 'WASTAGE LEDGER' : 'AUDIT VOUCHER',
+        entry: le,
+      }));
+
+    const combined = [...purchaseDocs, ...adjustmentDocs].sort((a, b) => {
+      const ta = a.dateVal instanceof Date ? a.dateVal.getTime() : 0;
+      const tb = b.dateVal instanceof Date ? b.dateVal.getTime() : 0;
+      return tb - ta;
+    });
+
+    const q = voucherSearch.trim().toLowerCase();
+    return combined.filter((doc) => {
+      if (voucherTypeFilter !== 'all' && doc.docKind !== voucherTypeFilter) return false;
+      if ((voucherDateFrom || voucherDateTo) && !matchesDateRange(doc.dateVal, voucherDateFrom, voucherDateTo)) {
+        return false;
+      }
+      if (q) {
+        const hay = `${doc.docNo} ${doc.title} ${doc.subtitle} ${doc.badgeText}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [invoices, ledgerEntries, voucherSearch, voucherTypeFilter, voucherDateFrom, voucherDateTo]);
+
   const openAdjustModal = (targetProduct?: Product) => {
     const chosen = targetProduct ?? filteredAndSorted[0] ?? products[0] ?? null;
     if (!chosen) return;
     setAdjustProductId(chosen.id);
     setAdjustType('subtract');
+    setAdjustTrackMode('adjustment_invoice');
     setAdjustQty(1);
     setAdjustReason(ADJUSTMENT_REASONS[0]);
     setAdjustNotes('');
     setAdjustEventDate(getTodayInputDate());
-    setAdjustVoucherNo(`ADJ-${Date.now().toString().slice(-4)}`);
+    setAdjustVoucherNo(suggestAdjustmentInvoiceNo());
+    setAdjustSupplierId('walkin');
+    setAdjustSupplyType('intra_state');
+    setAdjustPaymentMode('upi');
+    setAdjustUnitRate(chosen.purchasePrice);
     setRecordWastageLedger(chosen.purchasePrice > 0);
     setAdjustError(null);
     setShowAdjustModal(true);
@@ -387,28 +603,157 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
     return { nextQty, delta };
   }, [adjustProduct, adjustType, adjustQty]);
 
+  const adjustPurchasePreview = useMemo(() => {
+    if (!adjustProduct || adjustType !== 'add' || adjustTrackMode !== 'purchase_bill') return null;
+    const qtyToAdd = Math.max(0, adjustQty);
+    return computePurchaseBillLine({
+      productId: adjustProduct.id,
+      sku: adjustProduct.sku,
+      name: adjustProduct.name,
+      category: adjustProduct.category,
+      hsnCode: adjustProduct.hsnCode,
+      unit: adjustProduct.unit,
+      qty: qtyToAdd,
+      unitPrice: Math.max(0, adjustUnitRate),
+      gstRate: adjustProduct.gstRate,
+      batchNo: adjustProduct.batchNo,
+      expiryDate: adjustProduct.expiryDate,
+      supplyType: adjustSupplyType,
+    });
+  }, [adjustProduct, adjustType, adjustTrackMode, adjustQty, adjustUnitRate, adjustSupplyType, store.defaultTaxInclusive]);
+
   const handleSaveAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canAdjustStock || !adjustProduct) return;
+    if (!adjustVoucherNo.trim()) {
+      setAdjustError(
+        adjustType === 'add' && adjustTrackMode === 'purchase_bill'
+          ? 'Purchase Bill Number is required.'
+          : 'Stock Adjustment Invoice / Voucher # is required so every stock change is tracked.'
+      );
+      return;
+    }
+    if (!adjustEventDate) {
+      setAdjustError('Adjustment / Bill Date is required.');
+      return;
+    }
+    if (adjustPreview.delta === 0) {
+      setAdjustError('Net stock change is 0. Enter a quantity change before issuing an invoice/voucher.');
+      return;
+    }
+
     setSaving(true);
     setAdjustError(null);
     try {
-      const updatedQty = await adjustProductStockAtomic({
-        storeId: store.storeId,
-        product: adjustProduct,
-        adjustmentType: adjustType,
-        qtyInput: adjustQty,
-        reason: adjustReason,
-        notes: adjustNotes,
-        recordWastageLedger,
-        actorRole: role,
-        eventDate: adjustEventDate,
-        voucherNo: adjustVoucherNo,
-      });
-      setAdjustFeedback(
-        `Stock updated for "${adjustProduct.name}" (${adjustEventDate}): ${adjustProduct.stockQty} -> ${updatedQty} ${adjustProduct.unit}.`
-      );
-      setShowAdjustModal(false);
+      if (adjustType === 'add' && adjustTrackMode === 'purchase_bill') {
+        if (!canCreateBills) {
+          throw new Error('Your role does not have permission to create Purchase Bills.');
+        }
+        const selectedSupplier =
+          adjustSupplierId === 'walkin' ? null : customers.find((c) => c.id === adjustSupplierId) ?? null;
+        const line = computePurchaseBillLine({
+          productId: adjustProduct.id,
+          sku: adjustProduct.sku,
+          name: adjustProduct.name,
+          category: adjustProduct.category,
+          hsnCode: adjustProduct.hsnCode,
+          unit: adjustProduct.unit,
+          qty: adjustPreview.delta,
+          unitPrice: Math.max(0, adjustUnitRate),
+          gstRate: adjustProduct.gstRate,
+          batchNo: adjustProduct.batchNo,
+          expiryDate: adjustProduct.expiryDate,
+          supplyType: adjustSupplyType,
+        });
+        const invoicePayload: Omit<Invoice, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'> = {
+          invoiceNo: adjustVoucherNo.trim(),
+          voucherType: 'purchase',
+          customerId: selectedSupplier?.id ?? 'walkin',
+          customerName: selectedSupplier?.name ?? 'Cash / Direct Supplier',
+          customerGstin: selectedSupplier?.gstin ?? '',
+          supplyType: adjustSupplyType,
+          paymentMode: adjustPaymentMode,
+          paymentStatus: adjustPaymentMode === 'credit' ? 'unpaid' : 'paid',
+          subtotal: line.taxableAmount,
+          cgstTotal: line.cgstAmount,
+          sgstTotal: line.sgstAmount,
+          igstTotal: line.igstAmount,
+          discountTotal: 0,
+          grandTotal: line.lineTotal,
+          items: [line],
+          prescriptionRef: '',
+          alterationNotes: adjustNotes.trim() || `Stock-inward purchase for ${adjustProduct.name}`,
+          billDate: adjustEventDate,
+        };
+        const createdId = await createInvoiceAtomic({
+          storeId: store.storeId,
+          invoice: invoicePayload,
+          catalogProducts: products,
+          selectedCustomer: selectedSupplier,
+          actorRole: role,
+          integrations,
+        });
+        setLastIssuedPrint({
+          label: `Print Purchase Bill (${invoicePayload.invoiceNo})`,
+          target: {
+            kind: 'invoice',
+            invoice: {
+              id: createdId,
+              storeId: store.storeId,
+              ...invoicePayload,
+              createdBy: '',
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            customer: selectedSupplier,
+          },
+        });
+        setAdjustFeedback(
+          `Purchase Bill ${invoicePayload.invoiceNo} (${adjustEventDate}) recorded for "${adjustProduct.name}": ${adjustProduct.stockQty} -> ${adjustPreview.nextQty} ${adjustProduct.unit}.`
+        );
+        setShowAdjustModal(false);
+      } else {
+        const { nextQty, voucherNo, entryId } = await adjustProductStockAtomic({
+          storeId: store.storeId,
+          product: adjustProduct,
+          adjustmentType: adjustType,
+          qtyInput: adjustQty,
+          reason: adjustReason,
+          notes: adjustNotes,
+          recordWastageLedger,
+          actorRole: role,
+          eventDate: adjustEventDate,
+          voucherNo: adjustVoucherNo,
+        });
+        const isReduction = adjustPreview.delta < 0;
+        const trackedCostAmount =
+          recordWastageLedger && adjustProduct.purchasePrice > 0
+            ? Number((Math.abs(adjustPreview.delta) * adjustProduct.purchasePrice).toFixed(2))
+            : 0;
+        const previewEntry: LedgerEntry = {
+          id: entryId,
+          storeId: store.storeId,
+          voucherNo,
+          entryType: isReduction && recordWastageLedger ? 'wastage' : 'journal',
+          accountHead: 'Stock Adjustment Invoice',
+          partyId: adjustProduct.id,
+          partyName: `${adjustProduct.name} (${adjustProduct.sku})`,
+          amount: trackedCostAmount,
+          paymentMode: 'credit',
+          narration: `${adjustProduct.stockQty} -> ${nextQty} ${adjustProduct.unit} (${adjustPreview.delta >= 0 ? '+' : ''}${adjustPreview.delta}) · ${adjustReason}${adjustNotes ? ` · ${adjustNotes}` : ''}`,
+          eventDate: adjustEventDate,
+          createdBy: '',
+          createdAt: new Date(),
+        };
+        setLastIssuedPrint({
+          label: `Print Adjustment Invoice (${voucherNo})`,
+          target: { kind: 'voucher', entry: previewEntry },
+        });
+        setAdjustFeedback(
+          `Stock Adjustment Invoice ${voucherNo} (${adjustEventDate}) issued for "${adjustProduct.name}": ${adjustProduct.stockQty} -> ${nextQty} ${adjustProduct.unit}.`
+        );
+        setShowAdjustModal(false);
+      }
     } catch (err) {
       setAdjustError(err instanceof Error ? err.message : 'Unable to adjust stock');
     } finally {
@@ -419,10 +764,155 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canManageProducts) return;
+    setSaveError(null);
+
+    if (editing) {
+      setSaving(true);
+      try {
+        await saveProduct(
+          store.storeId,
+          { ...form, stockQty: editing.stockQty },
+          role,
+          editing.id
+        );
+        setAdjustFeedback(`Updated catalog details for "${form.name}". Stock quantity remains ${editing.stockQty} ${editing.unit}.`);
+        setLastIssuedPrint(null);
+        setShowModal(false);
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : 'Unable to save item');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    // Creating a new product
+    if (form.stockQty > 0) {
+      if (!canCreateBills) {
+        setSaveError('Creating an item with opening stock > 0 requires Purchase Bill creation permission. Set Opening Stock to 0 to create SKU metadata only.');
+        return;
+      }
+      if (!newPurchaseBillNo.trim()) {
+        setSaveError('Purchase Bill Number is required whenever opening/inward stock is greater than 0.');
+        return;
+      }
+      if (!form.eventDate) {
+        setSaveError('Purchase Bill Date is required.');
+        return;
+      }
+
+      setSaving(true);
+      try {
+        const newProductId = createProductDraftId();
+        const cleanSku = form.sku.trim() || newProductId.slice(-6).toUpperCase();
+        const selectedSupplier =
+          newPurchaseSupplierId === 'walkin'
+            ? null
+            : customers.find((c) => c.id === newPurchaseSupplierId) ?? null;
+
+        const lineItem = computePurchaseBillLine({
+          productId: newProductId,
+          sku: cleanSku,
+          name: form.name.trim(),
+          category: form.category,
+          hsnCode: form.hsnCode.trim(),
+          unit: form.unit,
+          qty: form.stockQty,
+          unitPrice: Math.max(0, form.purchasePrice),
+          gstRate: form.gstRate,
+          batchNo: form.batchNo.trim(),
+          expiryDate: form.expiryDate,
+          supplyType: newPurchaseSupplyType,
+        });
+
+        const invoicePayload: Omit<Invoice, 'id' | 'storeId' | 'createdBy' | 'createdAt' | 'updatedAt'> = {
+          invoiceNo: newPurchaseBillNo.trim(),
+          voucherType: 'purchase',
+          customerId: selectedSupplier?.id ?? 'walkin',
+          customerName: selectedSupplier?.name ?? 'Cash / Direct Supplier',
+          customerGstin: selectedSupplier?.gstin ?? '',
+          supplyType: newPurchaseSupplyType,
+          paymentMode: newPurchasePaymentMode,
+          paymentStatus: newPurchasePaymentMode === 'credit' ? 'unpaid' : 'paid',
+          subtotal: lineItem.taxableAmount,
+          cgstTotal: lineItem.cgstAmount,
+          sgstTotal: lineItem.sgstAmount,
+          igstTotal: lineItem.igstAmount,
+          discountTotal: 0,
+          grandTotal: lineItem.lineTotal,
+          items: [lineItem],
+          prescriptionRef: '',
+          alterationNotes: newPurchaseNotes.trim() || `Opening stock-wise purchase inward for ${form.name.trim()}`,
+          billDate: form.eventDate,
+        };
+
+        const createdId = await createInvoiceAtomic({
+          storeId: store.storeId,
+          invoice: invoicePayload,
+          catalogProducts: products,
+          newProducts: [
+            {
+              id: newProductId,
+              sku: cleanSku,
+              barcode: form.barcode.trim(),
+              name: form.name.trim(),
+              category: form.category,
+              unit: form.unit,
+              purchasePrice: Math.max(0, form.purchasePrice),
+              sellingPrice: Math.max(0, form.sellingPrice),
+              mrp: Math.max(0, form.mrp),
+              gstRate: form.gstRate,
+              hsnCode: form.hsnCode.trim(),
+              stockQty: form.stockQty,
+              minStockLevel: form.minStockLevel,
+              batchNo: form.batchNo.trim(),
+              expiryDate: form.expiryDate,
+              brandOrSalt: form.brandOrSalt.trim(),
+              variantSpec: form.variantSpec.trim(),
+              eventDate: form.eventDate,
+            },
+          ],
+          selectedCustomer: selectedSupplier,
+          actorRole: role,
+          integrations,
+        });
+
+        setLastIssuedPrint({
+          label: `Print Purchase Bill (${invoicePayload.invoiceNo})`,
+          target: {
+            kind: 'invoice',
+            invoice: {
+              id: createdId,
+              storeId: store.storeId,
+              ...invoicePayload,
+              createdBy: '',
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            customer: selectedSupplier,
+          },
+        });
+        setAdjustFeedback(
+          `Added "${form.name.trim()}" (${form.stockQty} ${form.unit}) and generated Purchase Bill ${invoicePayload.invoiceNo} (${form.eventDate}).`
+        );
+        setShowModal(false);
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : 'Unable to save item with purchase bill');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    // New SKU with 0 opening stock -> catalog item only, no purchase bill needed
     setSaving(true);
     try {
-      await saveProduct(store.storeId, form, role, editing?.id);
+      await saveProduct(store.storeId, { ...form, stockQty: 0 }, role);
+      setLastIssuedPrint(null);
+      setAdjustFeedback(`Created SKU "${form.name.trim()}" with 0 opening stock. Add stock anytime via Purchase Bill.`);
       setShowModal(false);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Unable to save item');
     } finally {
       setSaving(false);
     }
@@ -529,66 +1019,32 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
         </div>
       </div>
 
-      {/* Primary Toolbar */}
+      {/* Section Toggle + Quick Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search product name, brand, spec..."
-              className={`pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg bg-white w-56 focus:outline-none focus:ring-2 ${theme.ringFocus}`}
-            />
-          </div>
-
-          <input
-            type="text"
-            value={numberFilter}
-            onChange={(e) => setNumberFilter(e.target.value)}
-            placeholder="Filter SKU / Barcode / HSN / Batch #"
-            className={`px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white w-52 focus:outline-none focus:ring-2 ${theme.ringFocus}`}
-          />
-
-          <div className="flex items-center p-1 bg-slate-200/80 rounded-lg">
-            {(
-              [
-                { id: 'all', label: `All (${products.length})` },
-                { id: 'in_stock', label: 'In Stock' },
-                { id: 'low_stock', label: 'Low Stock' },
-                { id: 'out_of_stock', label: 'Out of Stock' },
-                ...(vertical.showExpiry ? [{ id: 'expiring', label: 'Expiring' } as const] : []),
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setFilterMode(tab.id)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  filterMode === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-center p-1 bg-slate-200/80 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setViewSection('inventory')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 transition-colors ${
+              viewSection === 'inventory' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Boxes className="w-3.5 h-3.5" />
+            Inventory Stock ({products.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewSection('vouchers')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 transition-colors ${
+              viewSection === 'vouchers' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <FileCheck2 className="w-3.5 h-3.5" />
+            Purchase Bills &amp; Adjustment Invoices ({trackedStockDocuments.length})
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setShowAdvancedFilters((v) => !v)}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border rounded-lg whitespace-nowrap shrink-0 transition-colors ${
-              showAdvancedFilters || hasActiveFilters
-                ? theme.softSurface + ' ' + theme.accentText
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            Filters &amp; Sort
-          </button>
-
           <button
             type="button"
             onClick={exportStockCsv}
@@ -604,7 +1060,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg whitespace-nowrap shrink-0"
             >
               <ArrowUpDown className="w-3.5 h-3.5" />
-              Adjust Stock
+              Adjust Stock (Invoice)
             </button>
           )}
           {canCreateBills && (
@@ -631,13 +1087,94 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
       </div>
 
       {adjustFeedback && (
-        <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
           <span>{adjustFeedback}</span>
-          <button type="button" onClick={() => setAdjustFeedback(null)} className="text-emerald-700 hover:text-emerald-900">
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {lastIssuedPrint && (
+              <button
+                type="button"
+                onClick={() => setPrintTarget(lastIssuedPrint.target)}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-emerald-900 bg-white border border-emerald-300 rounded-md hover:bg-emerald-100 whitespace-nowrap"
+              >
+                <Printer className="w-3 h-3" />
+                {lastIssuedPrint.label}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setAdjustFeedback(null);
+                setLastIssuedPrint(null);
+              }}
+              className="text-emerald-700 hover:text-emerald-900"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
+
+      {viewSection === 'inventory' ? (
+        <>
+          {/* Inventory Filter Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search product name, brand, spec..."
+                  className={`pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg bg-white w-56 focus:outline-none focus:ring-2 ${theme.ringFocus}`}
+                />
+              </div>
+
+              <input
+                type="text"
+                value={numberFilter}
+                onChange={(e) => setNumberFilter(e.target.value)}
+                placeholder="Filter SKU / Barcode / HSN / Batch #"
+                className={`px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white w-52 focus:outline-none focus:ring-2 ${theme.ringFocus}`}
+              />
+
+              <div className="flex items-center p-1 bg-slate-200/80 rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: `All (${products.length})` },
+                    { id: 'in_stock', label: 'In Stock' },
+                    { id: 'low_stock', label: 'Low Stock' },
+                    { id: 'out_of_stock', label: 'Out of Stock' },
+                    ...(vertical.showExpiry ? [{ id: 'expiring', label: 'Expiring' } as const] : []),
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setFilterMode(tab.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      filterMode === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowAdvancedFilters((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border rounded-lg whitespace-nowrap shrink-0 transition-colors ${
+                showAdvancedFilters || hasActiveFilters
+                  ? theme.softSurface + ' ' + theme.accentText
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Filters &amp; Sort
+            </button>
+          </div>
 
       {/* Expanded Filters & Sort Bar */}
       {showAdvancedFilters && (
@@ -926,6 +1463,148 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
           </tbody>
         </table>
       </div>
+        </>
+      ) : (
+        /* Tracked Purchase Bills & Stock Adjustment Invoices Tab */
+        <div className="space-y-3">
+          <div className="bg-white border border-slate-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={voucherSearch}
+                  onChange={(e) => setVoucherSearch(e.target.value)}
+                  placeholder="Search invoice #, item, supplier..."
+                  className="pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg bg-white w-60"
+                />
+              </div>
+              <div className="flex items-center p-1 bg-slate-200/80 rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: 'All Tracked Docs' },
+                    { id: 'purchase', label: 'Purchase Bills' },
+                    { id: 'adjustment', label: 'Adjustment Invoices' },
+                  ] as const
+                ).map((tOpt) => (
+                  <button
+                    key={tOpt.id}
+                    type="button"
+                    onClick={() => setVoucherTypeFilter(tOpt.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
+                      voucherTypeFilter === tOpt.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tOpt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={voucherDateFrom}
+                onChange={(e) => setVoucherDateFrom(e.target.value)}
+                className="px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+              />
+              <span className="text-slate-400">to</span>
+              <input
+                type="date"
+                value={voucherDateTo}
+                onChange={(e) => setVoucherDateTo(e.target.value)}
+                className="px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+              />
+              {(voucherSearch || voucherTypeFilter !== 'all' || voucherDateFrom || voucherDateTo) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoucherSearch('');
+                    setVoucherTypeFilter('all');
+                    setVoucherDateFrom('');
+                    setVoucherDateTo('');
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-medium text-teal-700 hover:underline"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="text-left font-semibold px-4 py-3">Date</th>
+                  <th className="text-left font-semibold px-3 py-3">Invoice / Voucher #</th>
+                  <th className="text-left font-semibold px-3 py-3">Document Type</th>
+                  <th className="text-left font-semibold px-3 py-3">Item / Supplier &amp; Qty Audit</th>
+                  <th className="text-right font-semibold px-3 py-3">Value / Cost Impact</th>
+                  <th className="text-right font-semibold px-4 py-3">Print</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {trackedStockDocuments.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-12 text-center text-slate-500">
+                      No purchase bills or stock adjustment invoices found for the selected filter.
+                    </td>
+                  </tr>
+                ) : (
+                  trackedStockDocuments.map((doc) => (
+                    <tr key={doc.id} className="hover:bg-slate-50/80">
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                        {doc.docKind === 'purchase'
+                          ? formatEventDate(doc.invoice.billDate, doc.invoice.createdAt)
+                          : formatEventDate(doc.entry.eventDate, doc.entry.createdAt)}
+                      </td>
+                      <td className="px-3 py-3 font-mono font-bold text-slate-900 whitespace-nowrap">
+                        {doc.docNo}
+                      </td>
+                      <td className="px-3 py-3 whitespace-nowrap">
+                        <span
+                          className={`inline-block px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                            doc.docKind === 'purchase'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                          }`}
+                        >
+                          {doc.badgeText}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="font-semibold text-slate-900">{doc.title}</div>
+                        <div className="text-[11px] text-slate-500 line-clamp-1">{doc.subtitle}</div>
+                        <div className="text-[10px] font-mono uppercase text-slate-400 mt-0.5">{doc.statusText}</div>
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono font-semibold tabular-nums text-slate-900 whitespace-nowrap">
+                        {formatCurrency(doc.amount, store.currency)}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (doc.docKind === 'purchase') {
+                              const cust = customers.find((c) => c.id === doc.invoice.customerId) ?? null;
+                              setPrintTarget({ kind: 'invoice', invoice: doc.invoice, customer: cust });
+                            } else {
+                              setPrintTarget({ kind: 'voucher', entry: doc.entry });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md"
+                        >
+                          <Printer className="w-3 h-3 text-teal-700" />
+                          Print
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Add / Edit Product Modal */}
       {showModal && (
@@ -935,13 +1614,26 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
             className="bg-white border border-slate-200 rounded-xl w-full max-w-2xl p-6 space-y-4 my-8"
           >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-base font-bold text-slate-900">
-                {editing ? 'Update Inventory SKU' : t.addProduct}
-              </h3>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  {editing ? 'Update Inventory SKU Details' : `${t.addProduct} (Stock-wise)`}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {editing
+                    ? 'Catalog metadata can be edited here. Stock quantity changes require a Purchase Bill or Stock Adjustment Invoice.'
+                    : 'Adding opening stock (> 0) automatically issues a tracked Purchase Bill for audit control.'}
+                </p>
+              </div>
               <button type="button" onClick={() => setShowModal(false)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {saveError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                {saveError}
+              </div>
+            )}
 
             <div className="grid sm:grid-cols-2 gap-3.5 text-xs">
               <div className="sm:col-span-2">
@@ -1021,13 +1713,13 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Purchase Price</label>
+                <label className="block font-semibold text-slate-700 mb-1">Purchase Price (per {form.unit})</label>
                 <input
                   type="number"
                   min="0"
                   step="any"
                   value={form.purchasePrice}
-                  onChange={(e) => setForm({ ...form, purchasePrice: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, purchasePrice: Math.max(0, Number(e.target.value)) })}
                   className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -1039,21 +1731,40 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   step="any"
                   required
                   value={form.sellingPrice}
-                  onChange={(e) => setForm({ ...form, sellingPrice: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, sellingPrice: Math.max(0, Number(e.target.value)) })}
                   className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Opening / Current Stock *</label>
+                <label className="flex items-center gap-1 font-semibold text-slate-700 mb-1">
+                  {editing ? (
+                    <>
+                      <Lock className="w-3 h-3 text-slate-500" /> Current Stock (Locked on Edit)
+                    </>
+                  ) : (
+                    'Opening / Inward Stock *'
+                  )}
+                </label>
                 <input
                   type="number"
                   min="0"
                   step="any"
                   required
-                  value={form.stockQty}
-                  onChange={(e) => setForm({ ...form, stockQty: Number(e.target.value) })}
-                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                  disabled={Boolean(editing)}
+                  readOnly={Boolean(editing)}
+                  value={editing ? editing.stockQty : form.stockQty}
+                  onChange={(e) => setForm({ ...form, stockQty: Math.max(0, Number(e.target.value)) })}
+                  className={`w-full px-3 py-2 font-mono border rounded-lg ${
+                    editing
+                      ? 'bg-slate-100 border-slate-200 text-slate-500 cursor-not-allowed'
+                      : 'border-slate-200 bg-white'
+                  }`}
                 />
+                {editing && (
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    Use <strong>Adjust Stock (Invoice)</strong> or <strong>Add Bill-Wise</strong> to change quantity.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Low-Stock Alert Threshold</label>
@@ -1062,7 +1773,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   min="0"
                   step="any"
                   value={form.minStockLevel}
-                  onChange={(e) => setForm({ ...form, minStockLevel: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, minStockLevel: Math.max(0, Number(e.target.value)) })}
                   className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
                 />
               </div>
@@ -1112,15 +1823,123 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                 </div>
               )}
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Stock / Entry Date</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  {!editing && form.stockQty > 0 ? 'Purchase Bill Date *' : 'Stock / Entry Date'}
+                </label>
                 <input
                   type="date"
+                  required={!editing && form.stockQty > 0}
                   value={form.eventDate}
                   onChange={(e) => setForm({ ...form, eventDate: e.target.value })}
                   className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
                 />
               </div>
             </div>
+
+            {/* Required Purchase Bill Panel whenever New SKU has Stock Qty > 0 */}
+            {!editing && form.stockQty > 0 && (
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-4 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-emerald-950 flex items-center gap-1.5">
+                      <ReceiptText className="w-4 h-4 text-emerald-700" />
+                      Purchase Bill Details (Required for Opening Stock)
+                    </div>
+                    <p className="text-[11px] text-emerald-800 mt-0.5">
+                      Adding {form.stockQty} {form.unit} creates a verified Purchase Bill in stock &amp; GST reports.
+                    </p>
+                  </div>
+                  {newProductBillPreview && (
+                    <div className="text-right font-mono">
+                      <div className="text-[10px] uppercase text-emerald-700">Purchase Bill Total</div>
+                      <div className="text-sm font-bold text-emerald-950 tabular-nums">
+                        {formatCurrency(newProductBillPreview.lineTotal, store.currency)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {!canCreateBills ? (
+                  <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-red-700 text-[11px]">
+                    Your role lacks permission to create Purchase Bills. Set Opening Stock to 0 to save SKU details only.
+                  </div>
+                ) : (
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Purchase Bill No. *</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          required
+                          maxLength={48}
+                          value={newPurchaseBillNo}
+                          onChange={(e) => setNewPurchaseBillNo(e.target.value)}
+                          placeholder="PUR-2026-0101"
+                          className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setNewPurchaseBillNo(suggestPurchaseBillNo())}
+                          className="px-2.5 py-2 text-[11px] font-semibold text-emerald-800 bg-white border border-emerald-200 rounded-lg hover:bg-emerald-50 shrink-0"
+                        >
+                          Auto
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Seller / Supplier</label>
+                      <select
+                        value={newPurchaseSupplierId}
+                        onChange={(e) => setNewPurchaseSupplierId(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="walkin">Cash / Direct Supplier</option>
+                        {sortedSuppliers.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} {c.ledgerType === 'supplier' ? '(Supplier)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">GST Supply Type</label>
+                      <select
+                        value={newPurchaseSupplyType}
+                        onChange={(e) => setNewPurchaseSupplyType(e.target.value as 'intra_state' | 'inter_state')}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="intra_state">Intra-State (CGST + SGST)</option>
+                        <option value="inter_state">Inter-State (IGST)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Settlement Mode</label>
+                      <select
+                        value={newPurchasePaymentMode}
+                        onChange={(e) => setNewPurchasePaymentMode(e.target.value as 'cash' | 'upi' | 'card' | 'credit')}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="upi">UPI / Bank Transfer (Paid)</option>
+                        <option value="cash">Cash (Paid)</option>
+                        <option value="card">Card (Paid)</option>
+                        <option value="credit">Credit / On Account (Payable)</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block font-semibold text-slate-700 mb-1">Purchase Bill Remarks</label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={newPurchaseNotes}
+                        onChange={(e) => setNewPurchaseNotes(e.target.value)}
+                        placeholder="Optional supplier challan, transport, or opening stock note..."
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
               <button
@@ -1132,10 +1951,14 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="px-5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+                disabled={saving || (!editing && form.stockQty > 0 && !canCreateBills)}
+                className="px-5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg"
               >
-                {saving ? 'Saving...' : 'Save Item'}
+                {saving
+                  ? 'Saving...'
+                  : !editing && form.stockQty > 0
+                  ? 'Save Item & Issue Purchase Bill'
+                  : 'Save Item'}
               </button>
             </div>
           </form>
@@ -1151,9 +1974,9 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
           >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
-                <h3 className="text-base font-bold text-slate-900">Stock Quantity Adjustment</h3>
+                <h3 className="text-base font-bold text-slate-900">Stock Quantity Adjustment (Tracked Invoice)</h3>
                 <p className="text-xs text-slate-500">
-                  Update physical stock levels with full audit logging and optional Daybook wastage posting.
+                  Every stock change requires an Adjustment Invoice or Purchase Bill so all inventory movements stay audited.
                 </p>
               </div>
               <button
@@ -1179,7 +2002,10 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   onChange={(e) => {
                     const nextP = products.find((item) => item.id === e.target.value);
                     setAdjustProductId(e.target.value);
-                    if (nextP) setRecordWastageLedger(nextP.purchasePrice > 0 && adjustType === 'subtract');
+                    if (nextP) {
+                      setAdjustUnitRate(nextP.purchasePrice);
+                      setRecordWastageLedger(nextP.purchasePrice > 0 && adjustType === 'subtract');
+                    }
                   }}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
@@ -1206,6 +2032,10 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                       type="button"
                       onClick={() => {
                         setAdjustType(op.id);
+                        if (op.id !== 'add') {
+                          setAdjustTrackMode('adjustment_invoice');
+                          setAdjustVoucherNo(suggestAdjustmentInvoiceNo());
+                        }
                         if (op.id === 'set') setAdjustQty(adjustProduct.stockQty);
                         else if (adjustQty === adjustProduct.stockQty) setAdjustQty(1);
                         if (op.id === 'subtract' && adjustProduct.purchasePrice > 0) {
@@ -1224,6 +2054,44 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                 </div>
               </div>
 
+              {adjustType === 'add' && canCreateBills && (
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Document / Tracking Type *</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdjustTrackMode('adjustment_invoice');
+                        setAdjustVoucherNo(suggestAdjustmentInvoiceNo());
+                      }}
+                      className={`px-3 py-2 rounded-lg border font-medium text-left transition-colors ${
+                        adjustTrackMode === 'adjustment_invoice'
+                          ? 'bg-indigo-50 border-indigo-400 text-indigo-900'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="font-semibold">Stock Adjustment Invoice</div>
+                      <div className="text-[10px] opacity-80">Audit surplus / bonus / opening fix</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdjustTrackMode('purchase_bill');
+                        setAdjustVoucherNo(suggestPurchaseBillNo());
+                      }}
+                      className={`px-3 py-2 rounded-lg border font-medium text-left transition-colors ${
+                        adjustTrackMode === 'purchase_bill'
+                          ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="font-semibold">Purchase Bill (Supplier Inward)</div>
+                      <div className="text-[10px] opacity-80">Full GST bill &amp; supplier ledger</div>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="grid sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -1241,18 +2109,32 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                     className="w-full px-3 py-2 font-mono tabular-nums border border-slate-200 rounded-lg"
                   />
                 </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Reason *</label>
-                  <select
-                    value={adjustReason}
-                    onChange={(e) => setAdjustReason(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                  >
-                    {ADJUSTMENT_REASONS.map((r) => (
-                      <option key={r} value={r}>{r}</option>
-                    ))}
-                  </select>
-                </div>
+                {adjustType === 'add' && adjustTrackMode === 'purchase_bill' ? (
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Purchase Rate (per {adjustProduct.unit})</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={adjustUnitRate}
+                      onChange={(e) => setAdjustUnitRate(Math.max(0, Number(e.target.value)))}
+                      className="w-full px-3 py-2 font-mono tabular-nums border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Reason *</label>
+                    <select
+                      value={adjustReason}
+                      onChange={(e) => setAdjustReason(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      {ADJUSTMENT_REASONS.map((r) => (
+                        <option key={r} value={r}>{r}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               {/* Live Before/After Preview */}
@@ -1286,6 +2168,58 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                 </div>
               </div>
 
+              {adjustType === 'add' && adjustTrackMode === 'purchase_bill' && (
+                <div className="grid sm:grid-cols-2 gap-3 p-3 bg-emerald-50/60 border border-emerald-200 rounded-lg">
+                  <div className="sm:col-span-2 flex items-center justify-between">
+                    <span className="font-semibold text-emerald-900">Supplier &amp; GST Settlement</span>
+                    {adjustPurchasePreview && (
+                      <span className="font-mono font-bold text-emerald-900 tabular-nums">
+                        Total: {formatCurrency(adjustPurchasePreview.lineTotal, store.currency)}
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Seller / Supplier</label>
+                    <select
+                      value={adjustSupplierId}
+                      onChange={(e) => setAdjustSupplierId(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="walkin">Cash / Direct Supplier</option>
+                      {sortedSuppliers.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} {c.ledgerType === 'supplier' ? '(Supplier)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">GST Supply Type</label>
+                    <select
+                      value={adjustSupplyType}
+                      onChange={(e) => setAdjustSupplyType(e.target.value as 'intra_state' | 'inter_state')}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="intra_state">Intra-State (CGST + SGST)</option>
+                      <option value="inter_state">Inter-State (IGST)</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold text-slate-700 mb-1">Settlement Mode</label>
+                    <select
+                      value={adjustPaymentMode}
+                      onChange={(e) => setAdjustPaymentMode(e.target.value as 'cash' | 'upi' | 'card' | 'credit')}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="upi">UPI / Bank Transfer (Paid)</option>
+                      <option value="cash">Cash (Paid)</option>
+                      <option value="card">Card (Paid)</option>
+                      <option value="credit">Credit / On Account (Payable)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Remarks / Reference Note</label>
                 <input
@@ -1293,14 +2227,18 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   maxLength={160}
                   value={adjustNotes}
                   onChange={(e) => setAdjustNotes(e.target.value)}
-                  placeholder="Optional batch, shelf check, or damage details..."
+                  placeholder="Optional batch, shelf check, supplier challan, or damage details..."
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg"
                 />
               </div>
 
               <div className="grid sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Adjustment Date *</label>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {adjustType === 'add' && adjustTrackMode === 'purchase_bill'
+                      ? 'Purchase Bill Date *'
+                      : 'Adjustment Date *'}
+                  </label>
                   <input
                     type="date"
                     required
@@ -1310,40 +2248,62 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Adjustment Ref / Voucher #</label>
-                  <input
-                    type="text"
-                    maxLength={48}
-                    value={adjustVoucherNo}
-                    onChange={(e) => setAdjustVoucherNo(e.target.value)}
-                    placeholder="ADJ-1001"
-                    className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
-                  />
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    {adjustType === 'add' && adjustTrackMode === 'purchase_bill'
+                      ? 'Purchase Bill No. *'
+                      : 'Adjustment Invoice / Voucher # *'}
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      required
+                      maxLength={48}
+                      value={adjustVoucherNo}
+                      onChange={(e) => setAdjustVoucherNo(e.target.value)}
+                      placeholder={adjustTrackMode === 'purchase_bill' ? 'PUR-2026-0101' : 'ADJ-2026-0101'}
+                      className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAdjustVoucherNo(
+                          adjustType === 'add' && adjustTrackMode === 'purchase_bill'
+                            ? suggestPurchaseBillNo()
+                            : suggestAdjustmentInvoiceNo()
+                        )
+                      }
+                      className="px-2.5 py-2 text-[11px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 shrink-0"
+                    >
+                      Auto
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              {adjustProduct.purchasePrice > 0 && adjustPreview.delta !== 0 && (
-                <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={recordWastageLedger}
-                    onChange={(e) => setRecordWastageLedger(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-teal-700"
-                  />
-                  <div>
-                    <div className="font-semibold text-slate-800">
-                      Post inventory adjustment value to Daybook (
-                      <span className="font-mono">
-                        {formatCurrency(Math.abs(adjustPreview.delta) * adjustProduct.purchasePrice, store.currency)}
-                      </span>
-                      )
+              {!(adjustType === 'add' && adjustTrackMode === 'purchase_bill') &&
+                adjustProduct.purchasePrice > 0 &&
+                adjustPreview.delta !== 0 && (
+                  <label className="flex items-start gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-lg cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={recordWastageLedger}
+                      onChange={(e) => setRecordWastageLedger(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-teal-700"
+                    />
+                    <div>
+                      <div className="font-semibold text-slate-800">
+                        Include financial cost value on Adjustment Invoice (
+                        <span className="font-mono">
+                          {formatCurrency(Math.abs(adjustPreview.delta) * adjustProduct.purchasePrice, store.currency)}
+                        </span>
+                        )
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        An immutable Stock Adjustment Invoice is always issued; checking this also records {adjustPreview.delta < 0 ? 'Wastage / Spoilage cost' : 'stock cost value'}.
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500">
-                      Records {adjustPreview.delta < 0 ? 'a Wastage / Spoilage' : 'a Journal Adjustment'} entry at cost price.
-                    </div>
-                  </div>
-                </label>
-              )}
+                  </label>
+                )}
             </div>
 
             <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
@@ -1356,10 +2316,14 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={saving}
+                disabled={saving || adjustPreview.delta === 0}
                 className="px-5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg"
               >
-                {saving ? 'Updating...' : 'Apply Stock Adjustment'}
+                {saving
+                  ? 'Issuing...'
+                  : adjustType === 'add' && adjustTrackMode === 'purchase_bill'
+                  ? 'Save Purchase Bill & Add Stock'
+                  : 'Issue Stock Adjustment Invoice'}
               </button>
             </div>
           </form>
@@ -1429,11 +2393,21 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
           invoices={invoices}
           integrations={integrations}
           onClose={() => setShowBillWiseModal(false)}
-          onSaved={({ invoiceNo, billDate, newSkuCount, updatedSkuCount }) =>
+          onSaved={({ invoiceNo, billDate, newSkuCount, updatedSkuCount }) => {
+            setLastIssuedPrint(null);
             setAdjustFeedback(
               `Purchase Bill ${invoiceNo} (${billDate}) saved: ${updatedSkuCount} existing item(s) updated and ${newSkuCount} new item(s) added to stock.`
-            )
-          }
+            );
+          }}
+        />
+      )}
+
+      {/* Printable Purchase Bill / Stock Adjustment Invoice Modal */}
+      {printTarget && (
+        <ReceiptPrintModal
+          store={store}
+          target={printTarget}
+          onClose={() => setPrintTarget(null)}
         />
       )}
     </div>

@@ -8,7 +8,9 @@ import {
   ReceiptText,
   ScanBarcode,
   Search,
+  Sparkles,
   Trash2,
+  Upload,
   Usb,
   X,
 } from 'lucide-react';
@@ -31,6 +33,11 @@ import { createInvoiceAtomic, createProductDraftId } from '../services/firestore
 import { formatCurrency, formatEventDate, getTodayInputDate } from '../utils/gstAndExport';
 import { BillDeleteConfirmModal, BillEditModal } from './BillEditModal';
 import { BillWisePurchaseModal } from './BillWisePurchaseModal';
+import {
+  PurchaseAutoImportModal,
+  type ParsedAutoImportExisting,
+  type ParsedAutoImportNew,
+} from './PurchaseAutoImportModal';
 import { ReceiptPrintModal, type PrintTarget } from './ReceiptPrintModal';
 
 interface PosBillingViewProps {
@@ -101,6 +108,8 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
   >([]);
   const [showNewItemModal, setShowNewItemModal] = useState(false);
   const [showBillWiseModal, setShowBillWiseModal] = useState(false);
+  const [showAutoImportModal, setShowAutoImportModal] = useState(false);
+  const [autoCreateOnScan, setAutoCreateOnScan] = useState(true);
   const [newItemDraft, setNewItemDraft] = useState({
     name: '',
     sku: '',
@@ -168,6 +177,10 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
           addProductToCart(matched);
           setScannerStatus(`Scanned: ${matched.name} (${matched.barcode || matched.sku})`);
           setSearchQuery('');
+        } else if (voucherType === 'purchase' && autoCreateOnScan && canManageProducts) {
+          e.preventDefault();
+          autoCreateAndAddPurchaseItem(buffer);
+          setSearchQuery('');
         }
         buffer = '';
       } else if (e.key.length === 1) {
@@ -206,14 +219,243 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
     });
   };
 
+  const autoCreateAndAddPurchaseItem = (rawToken: string) => {
+    if (!canManageProducts) return;
+    const token = rawToken.trim();
+    if (!token) return;
+    const lower = token.toLowerCase();
+
+    const existingDraft = pendingNewProducts.find(
+      (np) =>
+        np.barcode.toLowerCase() === lower ||
+        np.sku.toLowerCase() === lower ||
+        np.name.toLowerCase() === lower
+    );
+
+    if (existingDraft) {
+      setCart((prev) => {
+        const idx = prev.findIndex((row) => row.productId === existingDraft.id);
+        if (idx >= 0) {
+          return prev.map((r, i) => (i === idx ? { ...r, qty: Number((r.qty + 1).toFixed(3)) } : r));
+        }
+        return [
+          ...prev,
+          {
+            productId: existingDraft.id,
+            sku: existingDraft.sku,
+            name: existingDraft.name,
+            category: existingDraft.category,
+            hsnCode: existingDraft.hsnCode,
+            unit: existingDraft.unit,
+            qty: 1,
+            unitPrice: existingDraft.purchasePrice,
+            discountPct: 0,
+            gstRate: existingDraft.gstRate,
+            batchNo: existingDraft.batchNo,
+            expiryDate: existingDraft.expiryDate,
+          },
+        ];
+      });
+      setScannerStatus(`Auto-incremented new SKU: ${existingDraft.name}`);
+      return;
+    }
+
+    const pid = createProductDraftId();
+    const looksLikeBarcode = /^\d{6,14}$/.test(token);
+    const autoSku = looksLikeBarcode
+      ? `SKU-${token.slice(-6)}`
+      : `${store.businessType.slice(0, 3).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const displayName = looksLikeBarcode ? `Scanned Item ${token.slice(-6)}` : token;
+    const defaultGst = store.businessType === 'vegetable_market' ? 0 : 12;
+
+    const newProd: Omit<Product, 'storeId' | 'updatedBy' | 'createdAt' | 'updatedAt'> = {
+      id: pid,
+      sku: autoSku,
+      barcode: looksLikeBarcode ? token : '',
+      name: displayName,
+      category: vertical.categories[0],
+      unit: vertical.units[0],
+      purchasePrice: 0,
+      sellingPrice: 0,
+      mrp: 0,
+      gstRate: defaultGst,
+      hsnCode: '',
+      stockQty: 1,
+      minStockLevel: 10,
+      batchNo: '',
+      expiryDate: '',
+      brandOrSalt: '',
+      variantSpec: '',
+      eventDate: billDate || getTodayInputDate(),
+    };
+
+    setPendingNewProducts((prev) => [...prev, newProd]);
+    setCart((prev) => [
+      ...prev,
+      {
+        productId: pid,
+        sku: newProd.sku,
+        name: newProd.name,
+        category: newProd.category,
+        hsnCode: newProd.hsnCode,
+        unit: newProd.unit,
+        qty: 1,
+        unitPrice: 0,
+        discountPct: 0,
+        gstRate: defaultGst,
+        batchNo: '',
+        expiryDate: '',
+      },
+    ]);
+    setScannerStatus(`Auto-added "${displayName}" as a new stock item in this bill.`);
+  };
+
+  const lowStockProducts = useMemo(
+    () => products.filter((p) => p.stockQty <= p.minStockLevel),
+    [products]
+  );
+
+  const handleAutoFillLowStock = () => {
+    if (lowStockProducts.length === 0) return;
+    let addedCount = 0;
+    setCart((prev) => {
+      const next = [...prev];
+      const existingIds = new Set(prev.map((row) => row.productId));
+      for (const p of lowStockProducts) {
+        if (existingIds.has(p.id)) continue;
+        const targetStock = p.minStockLevel > 0 ? p.minStockLevel * 2 : 10;
+        const suggestedQty = Math.max(
+          1,
+          Number((targetStock - Math.max(0, p.stockQty)).toFixed(3))
+        );
+        next.push({
+          productId: p.id,
+          sku: p.sku,
+          name: p.name,
+          category: p.category,
+          hsnCode: p.hsnCode,
+          unit: p.unit,
+          qty: suggestedQty,
+          unitPrice: p.purchasePrice,
+          discountPct: 0,
+          gstRate: p.gstRate,
+          batchNo: p.batchNo,
+          expiryDate: p.expiryDate,
+        });
+        addedCount += 1;
+      }
+      return next;
+    });
+    setScannerStatus(
+      addedCount > 0
+        ? `Auto-added ${addedCount} low-stock item(s) with suggested restock quantities.`
+        : 'All low-stock items are already included in this purchase bill.'
+    );
+  };
+
+  const handleApplyAutoImport = ({
+    existingItems,
+    newItems,
+  }: {
+    existingItems: ParsedAutoImportExisting[];
+    newItems: ParsedAutoImportNew[];
+  }) => {
+    const effectiveDate = billDate || getTodayInputDate();
+    if (newItems.length > 0) {
+      setPendingNewProducts((prev) => [
+        ...prev,
+        ...newItems.map((item) => ({
+          id: item.id,
+          sku: item.sku,
+          barcode: item.barcode,
+          name: item.name,
+          category: item.category,
+          unit: item.unit,
+          purchasePrice: item.purchasePrice,
+          sellingPrice: item.sellingPrice,
+          mrp: item.mrp,
+          gstRate: item.gstRate,
+          hsnCode: item.hsnCode,
+          stockQty: item.qty,
+          minStockLevel: item.minStockLevel,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+          brandOrSalt: item.brandOrSalt,
+          variantSpec: item.variantSpec,
+          eventDate: effectiveDate,
+        })),
+      ]);
+    }
+
+    setCart((prev) => {
+      const next = [...prev];
+      for (const ex of existingItems) {
+        const idx = next.findIndex((row) => row.productId === ex.product.id);
+        if (idx >= 0) {
+          next[idx] = {
+            ...next[idx],
+            qty: Number((next[idx].qty + ex.qty).toFixed(3)),
+            unitPrice: ex.unitPrice > 0 ? ex.unitPrice : next[idx].unitPrice,
+            gstRate: ex.gstRate,
+          };
+        } else {
+          next.push({
+            productId: ex.product.id,
+            sku: ex.product.sku,
+            name: ex.product.name,
+            category: ex.product.category,
+            hsnCode: ex.product.hsnCode,
+            unit: ex.product.unit,
+            qty: ex.qty,
+            unitPrice: ex.unitPrice,
+            discountPct: 0,
+            gstRate: ex.gstRate,
+            batchNo: ex.product.batchNo,
+            expiryDate: ex.product.expiryDate,
+          });
+        }
+      }
+      for (const item of newItems) {
+        next.push({
+          productId: item.id,
+          sku: item.sku,
+          name: item.name,
+          category: item.category,
+          hsnCode: item.hsnCode,
+          unit: item.unit,
+          qty: item.qty,
+          unitPrice: item.purchasePrice,
+          discountPct: 0,
+          gstRate: item.gstRate,
+          batchNo: item.batchNo,
+          expiryDate: item.expiryDate,
+        });
+      }
+      return next;
+    });
+
+    setScannerStatus(
+      `Auto-imported ${existingItems.length} existing + ${newItems.length} new item(s) to purchase bill.`
+    );
+  };
+
   const handleBarcodeSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const q = searchQuery.trim().toLowerCase();
+    const raw = searchQuery.trim();
+    const q = raw.toLowerCase();
     if (!q) return;
-    const exact = products.find((p) => p.barcode.toLowerCase() === q || p.sku.toLowerCase() === q);
+    const exact = products.find(
+      (p) =>
+        p.barcode.toLowerCase() === q ||
+        p.sku.toLowerCase() === q ||
+        p.name.toLowerCase() === q
+    );
     if (exact) {
       addProductToCart(exact);
       setScannerStatus(`Added ${exact.name}`);
+      setSearchQuery('');
+    } else if (voucherType === 'purchase' && autoCreateOnScan && canManageProducts) {
+      autoCreateAndAddPurchaseItem(raw);
       setSearchQuery('');
     }
   };
@@ -434,10 +676,15 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
             .map((np) => {
               const cartLine = computedLines.find((l) => l.productId === np.id);
               if (!cartLine) return null;
+              const effectiveSell = np.sellingPrice > 0 ? np.sellingPrice : cartLine.unitPrice;
               return {
                 ...np,
+                name: cartLine.name.trim() || np.name,
+                gstRate: cartLine.gstRate,
                 stockQty: cartLine.qty,
                 purchasePrice: cartLine.unitPrice,
+                sellingPrice: effectiveSell,
+                mrp: np.mrp > 0 ? np.mrp : effectiveSell,
                 eventDate: effectiveBillDate,
               };
             })
@@ -670,6 +917,44 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
             </button>
           </form>
 
+          {voucherType === 'purchase' && canManageProducts && (
+            <label className="flex items-center justify-between gap-2 px-3 py-2 bg-indigo-50/70 border border-indigo-200 rounded-lg text-[11px] text-indigo-900 cursor-pointer">
+              <span className="font-medium">
+                Auto-create &amp; add unknown items on Scan / Enter
+              </span>
+              <input
+                type="checkbox"
+                checked={autoCreateOnScan}
+                onChange={(e) => setAutoCreateOnScan(e.target.checked)}
+                className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+              />
+            </label>
+          )}
+
+          {voucherType === 'purchase' &&
+            canManageProducts &&
+            searchQuery.trim().length > 0 &&
+            !products.some((p) => {
+              const q = searchQuery.trim().toLowerCase();
+              return (
+                p.barcode.toLowerCase() === q ||
+                p.sku.toLowerCase() === q ||
+                p.name.toLowerCase() === q
+              );
+            }) && (
+              <button
+                type="button"
+                onClick={() => {
+                  autoCreateAndAddPurchaseItem(searchQuery.trim());
+                  setSearchQuery('');
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg"
+              >
+                <PackagePlus className="w-3.5 h-3.5" />
+                <span>+ Auto-Add &ldquo;{searchQuery.trim()}&rdquo; to Bill &amp; Stock</span>
+              </button>
+            )}
+
           <div className="grid grid-cols-3 gap-2 text-xs">
             <select
               aria-label="Category filter"
@@ -709,7 +994,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
           <div className="grid sm:grid-cols-2 gap-2.5 max-h-[500px] overflow-y-auto pr-1">
             {filteredProducts.length === 0 ? (
               <div className="col-span-2 py-10 text-center text-xs text-slate-500">
-                No matching inventory items. Add SKUs in Stock &amp; Inventory.
+                No matching inventory items. {voucherType === 'purchase' && canManageProducts ? 'Press Enter or use Auto-Add above to create it automatically.' : 'Add SKUs in Stock & Inventory.'}
               </div>
             ) : (
               filteredProducts.map((p) => {
@@ -815,6 +1100,23 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                 Purchase Inward updates stock &amp; supplier ledger together.
               </span>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={lowStockProducts.length === 0}
+                  onClick={handleAutoFillLowStock}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 disabled:opacity-50 rounded-lg"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Auto-Add Low Stock ({lowStockProducts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAutoImportModal(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-sky-900 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Bulk Auto-Import (CSV / Paste)
+                </button>
                 {canManageProducts && (
                   <button
                     type="button"
@@ -940,13 +1242,66 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  computedLines.map((line, idx) => (
+                  computedLines.map((line, idx) => {
+                    const draftNewProd =
+                      voucherType === 'purchase'
+                        ? pendingNewProducts.find((np) => np.id === line.productId)
+                        : undefined;
+                    return (
                     <tr key={line.productId} className="hover:bg-slate-50/70">
                       <td className="px-3 py-2">
-                        <div className="font-medium text-slate-900">{line.name}</div>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          HSN {line.hsnCode || 'N/A'} {line.batchNo ? `· ${line.batchNo}` : ''}
-                        </div>
+                        {draftNewProd ? (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded border text-[10px] font-semibold bg-teal-50 text-teal-800 border-teal-200 shrink-0">
+                                New SKU
+                              </span>
+                              <input
+                                type="text"
+                                value={cart[idx].name}
+                                maxLength={140}
+                                onChange={(e) => {
+                                  const nextName = e.target.value;
+                                  setCart((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, name: nextName } : r))
+                                  );
+                                }}
+                                placeholder="Item name"
+                                className="w-full min-w-[120px] px-1.5 py-0.5 text-xs font-medium text-slate-900 border border-teal-200 rounded bg-white"
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 font-mono">
+                              <span>{line.sku}</span>
+                              <label className="inline-flex items-center gap-1">
+                                <span>Sell:</span>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="any"
+                                  value={draftNewProd.sellingPrice}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setPendingNewProducts((prev) =>
+                                      prev.map((np) =>
+                                        np.id === draftNewProd.id
+                                          ? { ...np, sellingPrice: val, mrp: np.mrp > 0 ? np.mrp : val }
+                                          : np
+                                      )
+                                    );
+                                  }}
+                                  className="w-16 px-1 py-0.5 text-right font-mono tabular-nums border border-slate-200 rounded bg-white text-slate-800"
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="font-medium text-slate-900">{line.name}</div>
+                            <div className="text-[11px] text-slate-500 font-mono">
+                              HSN {line.hsnCode || 'N/A'} {line.batchNo ? `· ${line.batchNo}` : ''}
+                            </div>
+                          </>
+                        )}
                         {store.businessType === 'vegetable_market' && (
                           <div className="flex flex-wrap gap-1 mt-1">
                             {vertical.quickQtyPresets.map((wt) => (
@@ -1014,7 +1369,11 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                       <td className="px-2 py-2 text-right">
                         <button
                           type="button"
-                          onClick={() => setCart((prev) => prev.filter((_, i) => i !== idx))}
+                          onClick={() => {
+                            const removedId = line.productId;
+                            setCart((prev) => prev.filter((_, i) => i !== idx));
+                            setPendingNewProducts((prev) => prev.filter((np) => np.id !== removedId));
+                          }}
                           className="p-1 text-slate-400 hover:text-red-600"
                           aria-label="Remove item"
                         >
@@ -1022,7 +1381,8 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                         </button>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1432,6 +1792,16 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
               `Purchase Bill ${invoiceNo} (${savedDate}) saved: ${updatedSkuCount} existing item(s) updated and ${newSkuCount} new item(s) added to stock.`
             )
           }
+        />
+      )}
+
+      {showAutoImportModal && (
+        <PurchaseAutoImportModal
+          store={store}
+          products={products}
+          canManageProducts={canManageProducts}
+          onClose={() => setShowAutoImportModal(false)}
+          onApply={handleApplyAutoImport}
         />
       )}
     </div>

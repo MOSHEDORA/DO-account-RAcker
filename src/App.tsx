@@ -715,6 +715,7 @@ function MainWorkspace() {
               products={products}
               customers={customers}
               invoices={invoices}
+              ledgerEntries={ledgerEntries}
               integrations={integrations}
             />
           )}
