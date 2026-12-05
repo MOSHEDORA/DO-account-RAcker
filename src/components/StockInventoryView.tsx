@@ -56,6 +56,11 @@ import { getProductDependencies } from '../utils/referentialIntegrity';
 import { BillWisePurchaseModal } from './BillWisePurchaseModal';
 import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
 import { type PrintTarget, ReceiptPrintModal } from './ReceiptPrintModal';
+import {
+  ExistingSuggestInput,
+  SearchableSelect,
+  type SearchableOption,
+} from './SearchableSelect';
 
 interface StockInventoryViewProps {
   store: StoreProfile;
@@ -184,6 +189,132 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
     });
   }, [customers]);
 
+  const [cloneSourceId, setCloneSourceId] = useState('');
+
+  const existingCatalogStats = useMemo(() => {
+    const catCounts = new Map<string, number>();
+    for (const c of vertical.categories) catCounts.set(c, 0);
+    const unitCounts = new Map<string, number>();
+    for (const u of vertical.units) unitCounts.set(u, 0);
+    const brandCounts = new Map<string, number>();
+    const variantCounts = new Map<string, number>();
+    const hsnMap = new Map<string, { gstRate: number; sampleName: string; count: number }>();
+
+    for (const p of products) {
+      if (p.category?.trim()) {
+        catCounts.set(p.category.trim(), (catCounts.get(p.category.trim()) ?? 0) + 1);
+      }
+      if (p.unit?.trim()) {
+        unitCounts.set(p.unit.trim(), (unitCounts.get(p.unit.trim()) ?? 0) + 1);
+      }
+      if (p.brandOrSalt?.trim()) {
+        brandCounts.set(p.brandOrSalt.trim(), (brandCounts.get(p.brandOrSalt.trim()) ?? 0) + 1);
+      }
+      if (p.variantSpec?.trim()) {
+        variantCounts.set(p.variantSpec.trim(), (variantCounts.get(p.variantSpec.trim()) ?? 0) + 1);
+      }
+      if (p.hsnCode?.trim()) {
+        const key = p.hsnCode.trim();
+        const prev = hsnMap.get(key);
+        hsnMap.set(key, {
+          gstRate: prev ? prev.gstRate : p.gstRate,
+          sampleName: prev ? prev.sampleName : p.name,
+          count: (prev?.count ?? 0) + 1,
+        });
+      }
+    }
+
+    const customReasons = new Set<string>(ADJUSTMENT_REASONS);
+    for (const le of ledgerEntries) {
+      if (
+        le.accountHead.toLowerCase().includes('stock adjustment') ||
+        le.accountHead.toLowerCase().includes('inventory adjustment') ||
+        le.entryType === 'wastage'
+      ) {
+        const parts = le.narration.split('·').map((s) => s.trim());
+        if (parts[1]) customReasons.add(parts[1]);
+      }
+    }
+
+    const hsnGstLookup = new Map<string, number>();
+    hsnMap.forEach((v, k) => hsnGstLookup.set(k.toLowerCase(), v.gstRate));
+
+    return {
+      allCategories: Array.from(catCounts.keys()),
+      categorySuggestions: Array.from(catCounts.entries()).map(([value, count]) => ({
+        value,
+        hint: count > 0 ? `${count} existing` : 'Preset',
+      })),
+      unitSuggestions: Array.from(unitCounts.entries()).map(([value, count]) => ({
+        value,
+        hint: count > 0 ? `${count} existing` : 'Preset',
+      })),
+      brandSuggestions: Array.from(brandCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([value, count]) => ({ value, hint: `${count} SKU${count === 1 ? '' : 's'}` })),
+      variantSuggestions: Array.from(variantCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([value, count]) => ({ value, hint: `${count} SKU${count === 1 ? '' : 's'}` })),
+      hsnSuggestions: Array.from(hsnMap.entries()).map(([value, info]) => ({
+        value,
+        hint: `${info.gstRate}% GST · ${info.sampleName.slice(0, 22)}`,
+      })),
+      hsnGstLookup,
+      reasonSuggestions: Array.from(customReasons).map((value) => ({
+        value,
+        hint: ADJUSTMENT_REASONS.includes(value) ? 'Standard' : 'Used before',
+      })),
+    };
+  }, [products, ledgerEntries, vertical.categories, vertical.units]);
+
+  const productOptions: SearchableOption[] = useMemo(() => {
+    return [...products]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((p) => ({
+        value: p.id,
+        label: p.name,
+        sublabel: [p.sku, p.category, p.brandOrSalt, p.hsnCode ? `HSN ${p.hsnCode}` : '']
+          .filter(Boolean)
+          .join(' · '),
+        meta: `${p.stockQty} ${p.unit}`,
+        metaTone: p.stockQty <= 0 ? 'rose' : p.stockQty <= p.minStockLevel ? 'amber' : 'emerald',
+        filterGroup: p.stockQty <= 0 ? 'out' : p.stockQty <= p.minStockLevel ? 'low' : 'in',
+        keywords: `${p.barcode} ${p.variantSpec} ${p.batchNo}`,
+      }));
+  }, [products]);
+
+  const supplierOptions: SearchableOption[] = useMemo(() => {
+    const walkinOpt: SearchableOption = {
+      value: 'walkin',
+      label: 'Cash / Direct Supplier',
+      sublabel: 'Direct cash or unlinked purchase',
+      filterGroup: 'always',
+    };
+    return [
+      walkinOpt,
+      ...sortedSuppliers.map((c): SearchableOption => ({
+        value: c.id,
+        label: c.name,
+        sublabel: [
+          c.ledgerType === 'supplier' ? 'Supplier' : c.ledgerType === 'both' ? 'Both' : 'Customer',
+          c.phone,
+          c.gstin,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta:
+          Math.abs(c.outstandingBalance) > 0
+            ? `${formatCurrency(Math.abs(c.outstandingBalance), store.currency)} ${
+                c.outstandingBalance > 0 ? 'Dr' : 'Cr'
+              }`
+            : 'Settled',
+        metaTone: c.outstandingBalance < 0 ? 'rose' : c.outstandingBalance > 0 ? 'amber' : 'emerald',
+        filterGroup: c.ledgerType === 'customer' ? 'customer' : 'supplier',
+        keywords: `${c.email} ${c.address}`,
+      })),
+    ];
+  }, [sortedSuppliers, store.currency]);
+
   const [form, setForm] = useState({
     sku: '',
     barcode: '',
@@ -206,6 +337,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
 
   const openNewModal = () => {
     setEditing(null);
+    setCloneSourceId('');
     setSaveError(null);
     const code = `${store.businessType.slice(0, 3).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
     setForm({
@@ -237,6 +369,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
 
   const openEditModal = (p: Product) => {
     setEditing(p);
+    setCloneSourceId('');
     setSaveError(null);
     setForm({
       sku: p.sku,
@@ -1187,7 +1320,7 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               className="w-full px-2.5 py-2 border border-slate-200 rounded-lg bg-white"
             >
               <option value="all">All Categories</option>
-              {vertical.categories.map((c) => (
+              {existingCatalogStats.allCategories.map((c) => (
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
@@ -1635,17 +1768,120 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               </div>
             )}
 
+            {!editing && products.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700">
+                    Quick-Fill from Existing Inventory (or jump straight to Restock)
+                  </span>
+                  {cloneSourceId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const chosen = products.find((item) => item.id === cloneSourceId);
+                        if (!chosen) return;
+                        setShowModal(false);
+                        openAdjustModal(chosen);
+                        setAdjustType('add');
+                        if (canCreateBills) {
+                          setAdjustTrackMode('purchase_bill');
+                          setAdjustVoucherNo(suggestPurchaseBillNo());
+                        }
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md whitespace-nowrap"
+                    >
+                      Restock This Existing SKU Instead
+                    </button>
+                  )}
+                </div>
+                <SearchableSelect
+                  value={cloneSourceId}
+                  onChange={(pickedId) => {
+                    setCloneSourceId(pickedId);
+                    const src = products.find((item) => item.id === pickedId);
+                    if (!src) return;
+                    setForm((prev) => ({
+                      ...prev,
+                      name: prev.name.trim() ? prev.name : `${src.name} (Variant)`,
+                      category: src.category,
+                      unit: src.unit,
+                      brandOrSalt: src.brandOrSalt,
+                      variantSpec: src.variantSpec,
+                      purchasePrice: src.purchasePrice,
+                      sellingPrice: src.sellingPrice,
+                      mrp: src.mrp,
+                      gstRate: src.gstRate,
+                      hsnCode: src.hsnCode,
+                      minStockLevel: src.minStockLevel,
+                    }));
+                  }}
+                  options={productOptions}
+                  placeholder="Pick an existing item to copy Category, HSN, GST%, Prices & Unit..."
+                  searchPlaceholder="Filter existing SKUs by name, SKU, HSN, brand..."
+                  filterGroups={[
+                    { id: 'all', label: 'All SKUs' },
+                    { id: 'in', label: 'In Stock' },
+                    { id: 'low', label: 'Low Stock' },
+                    { id: 'out', label: 'Out of Stock' },
+                  ]}
+                  clearableToValue=""
+                />
+              </div>
+            )}
+
             <div className="grid sm:grid-cols-2 gap-3.5 text-xs">
               <div className="sm:col-span-2">
                 <label className="block font-semibold text-slate-700 mb-1">Item Name *</label>
-                <input
-                  type="text"
+                <ExistingSuggestInput
                   required
                   maxLength={140}
                   value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  onChange={(val) => setForm({ ...form, name: val })}
+                  suggestions={products.map((p) => ({
+                    value: p.name,
+                    hint: `${p.sku} · ${p.stockQty} ${p.unit}`,
+                  }))}
+                  placeholder="Type item name or inspect existing items..."
+                  inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 />
+                {!editing && form.name.trim().length >= 2 && (() => {
+                  const q = form.name.trim().toLowerCase();
+                  const matches = products
+                    .filter(
+                      (p) =>
+                        p.name.toLowerCase().includes(q) ||
+                        p.sku.toLowerCase() === q
+                    )
+                    .slice(0, 3);
+                  if (matches.length === 0) return null;
+                  return (
+                    <div className="mt-1.5 p-2 bg-amber-50/80 border border-amber-200 rounded-lg space-y-1">
+                      <div className="text-[11px] font-semibold text-amber-900">
+                        Already exists in inventory — avoid duplicates or add stock directly:
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {matches.map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setShowModal(false);
+                              openAdjustModal(m);
+                              setAdjustType('add');
+                              if (canCreateBills) {
+                                setAdjustTrackMode('purchase_bill');
+                                setAdjustVoucherNo(suggestPurchaseBillNo());
+                              }
+                            }}
+                            className="px-2 py-1 text-[11px] font-medium bg-white hover:bg-amber-100 border border-amber-300 rounded text-amber-950"
+                          >
+                            + Add Stock to &ldquo;{m.name}&rdquo; ({m.stockQty} {m.unit})
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">SKU Code *</label>
@@ -1670,46 +1906,46 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Category</label>
-                <select
+                <ExistingSuggestInput
+                  maxLength={80}
                   value={form.category}
-                  onChange={(e) => setForm({ ...form, category: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                >
-                  {vertical.categories.map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setForm({ ...form, category: val })}
+                  suggestions={existingCatalogStats.categorySuggestions}
+                  placeholder="Select existing or type category"
+                  inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Unit</label>
-                <select
+                <ExistingSuggestInput
+                  maxLength={32}
                   value={form.unit}
-                  onChange={(e) => setForm({ ...form, unit: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                >
-                  {vertical.units.map((u) => (
-                    <option key={u} value={u}>{u}</option>
-                  ))}
-                </select>
+                  onChange={(val) => setForm({ ...form, unit: val })}
+                  suggestions={existingCatalogStats.unitSuggestions}
+                  placeholder="Select existing or type unit"
+                  inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">{vertical.brandOrSaltLabel}</label>
-                <input
-                  type="text"
+                <ExistingSuggestInput
                   maxLength={120}
                   value={form.brandOrSalt}
-                  onChange={(e) => setForm({ ...form, brandOrSalt: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  onChange={(val) => setForm({ ...form, brandOrSalt: val })}
+                  suggestions={existingCatalogStats.brandSuggestions}
+                  placeholder="Pick existing or type new..."
+                  inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 />
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">{vertical.variantSpecLabel}</label>
-                <input
-                  type="text"
+                <ExistingSuggestInput
                   maxLength={120}
                   value={form.variantSpec}
-                  onChange={(e) => setForm({ ...form, variantSpec: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  onChange={(val) => setForm({ ...form, variantSpec: val })}
+                  suggestions={existingCatalogStats.variantSuggestions}
+                  placeholder="Pick existing or type spec..."
+                  inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 />
               </div>
               <div>
@@ -1791,12 +2027,20 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">HSN / SAC Code</label>
-                <input
-                  type="text"
+                <ExistingSuggestInput
                   maxLength={16}
                   value={form.hsnCode}
-                  onChange={(e) => setForm({ ...form, hsnCode: e.target.value })}
-                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                  onChange={(val) => {
+                    const matchedGst = existingCatalogStats.hsnGstLookup.get(val.trim().toLowerCase());
+                    setForm((prev) => ({
+                      ...prev,
+                      hsnCode: val,
+                      gstRate: matchedGst !== undefined ? matchedGst : prev.gstRate,
+                    }));
+                  }}
+                  suggestions={existingCatalogStats.hsnSuggestions}
+                  placeholder="Pick existing HSN or type..."
+                  inputClassName="px-3 py-2 font-mono border border-slate-200 rounded-lg bg-white"
                 />
               </div>
               {vertical.showBatch && (
@@ -1888,18 +2132,24 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                     </div>
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">Seller / Supplier</label>
-                      <select
+                      <SearchableSelect
                         value={newPurchaseSupplierId}
-                        onChange={(e) => setNewPurchaseSupplierId(e.target.value)}
-                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                      >
-                        <option value="walkin">Cash / Direct Supplier</option>
-                        {sortedSuppliers.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} {c.ledgerType === 'supplier' ? '(Supplier)' : ''}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(nextId) => {
+                          setNewPurchaseSupplierId(nextId);
+                          if (nextId === 'walkin' && newPurchasePaymentMode === 'credit') {
+                            setNewPurchasePaymentMode('upi');
+                          }
+                        }}
+                        options={supplierOptions}
+                        placeholder="Select supplier..."
+                        searchPlaceholder="Filter existing sellers / suppliers..."
+                        filterGroups={[
+                          { id: 'all', label: 'All Parties' },
+                          { id: 'supplier', label: 'Suppliers' },
+                          { id: 'customer', label: 'Customers' },
+                        ]}
+                        defaultFilterGroup="supplier"
+                      />
                     </div>
                     <div>
                       <label className="block font-semibold text-slate-700 mb-1">GST Supply Type</label>
@@ -1997,24 +2247,26 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
             <div className="space-y-3.5 text-xs">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Product / SKU *</label>
-                <select
+                <SearchableSelect
                   value={adjustProductId}
-                  onChange={(e) => {
-                    const nextP = products.find((item) => item.id === e.target.value);
-                    setAdjustProductId(e.target.value);
+                  onChange={(nextId) => {
+                    const nextP = products.find((item) => item.id === nextId);
+                    setAdjustProductId(nextId);
                     if (nextP) {
                       setAdjustUnitRate(nextP.purchasePrice);
                       setRecordWastageLedger(nextP.purchasePrice > 0 && adjustType === 'subtract');
                     }
                   }}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                >
-                  {products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.sku}) — Current: {p.stockQty} {p.unit}
-                    </option>
-                  ))}
-                </select>
+                  options={productOptions}
+                  placeholder="Select existing product..."
+                  searchPlaceholder="Search product name, SKU, barcode, brand..."
+                  filterGroups={[
+                    { id: 'all', label: 'All SKUs' },
+                    { id: 'in', label: 'In Stock' },
+                    { id: 'low', label: 'Low Stock' },
+                    { id: 'out', label: 'Out of Stock' },
+                  ]}
+                />
               </div>
 
               <div>
@@ -2124,15 +2376,15 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                 ) : (
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Reason *</label>
-                    <select
+                    <ExistingSuggestInput
+                      required
+                      maxLength={100}
                       value={adjustReason}
-                      onChange={(e) => setAdjustReason(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                    >
-                      {ADJUSTMENT_REASONS.map((r) => (
-                        <option key={r} value={r}>{r}</option>
-                      ))}
-                    </select>
+                      onChange={setAdjustReason}
+                      suggestions={existingCatalogStats.reasonSuggestions}
+                      placeholder="Select standard or past reason..."
+                      inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    />
                   </div>
                 )}
               </div>
@@ -2180,18 +2432,24 @@ export const StockInventoryView: React.FC<StockInventoryViewProps> = ({
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Seller / Supplier</label>
-                    <select
+                    <SearchableSelect
                       value={adjustSupplierId}
-                      onChange={(e) => setAdjustSupplierId(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                    >
-                      <option value="walkin">Cash / Direct Supplier</option>
-                      {sortedSuppliers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} {c.ledgerType === 'supplier' ? '(Supplier)' : ''}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(nextId) => {
+                        setAdjustSupplierId(nextId);
+                        if (nextId === 'walkin' && adjustPaymentMode === 'credit') {
+                          setAdjustPaymentMode('upi');
+                        }
+                      }}
+                      options={supplierOptions}
+                      placeholder="Select supplier..."
+                      searchPlaceholder="Filter existing sellers / suppliers..."
+                      filterGroups={[
+                        { id: 'all', label: 'All Parties' },
+                        { id: 'supplier', label: 'Suppliers' },
+                        { id: 'customer', label: 'Customers' },
+                      ]}
+                      defaultFilterGroup="supplier"
+                    />
                   </div>
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">GST Supply Type</label>

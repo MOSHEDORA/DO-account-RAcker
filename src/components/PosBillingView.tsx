@@ -39,6 +39,11 @@ import {
   type ParsedAutoImportNew,
 } from './PurchaseAutoImportModal';
 import { ReceiptPrintModal, type PrintTarget } from './ReceiptPrintModal';
+import {
+  ExistingSuggestInput,
+  SearchableSelect,
+  type SearchableOption,
+} from './SearchableSelect';
 
 interface PosBillingViewProps {
   store: StoreProfile;
@@ -100,8 +105,10 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
   const [paymentMode, setPaymentMode] = useState<'cash' | 'upi' | 'card' | 'credit'>('upi');
   const [searchQuery, setSearchQuery] = useState('');
   const [posCategoryFilter, setPosCategoryFilter] = useState<string>('all');
+  const [posBrandFilter, setPosBrandFilter] = useState<string>('all');
   const [posStockFilter, setPosStockFilter] = useState<'all' | 'in_stock' | 'low_stock'>('all');
   const [posSort, setPosSort] = useState<'name_asc' | 'price_asc' | 'price_desc' | 'qty_asc' | 'qty_desc'>('name_asc');
+  const [quickAddProductId, setQuickAddProductId] = useState<string>('');
   const [cart, setCart] = useState<CartRow[]>([]);
   const [pendingNewProducts, setPendingNewProducts] = useState<
     Array<Omit<Product, 'storeId' | 'updatedBy' | 'createdAt' | 'updatedAt'>>
@@ -460,10 +467,96 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
     }
   };
 
+  const existingCatalogMeta = useMemo(() => {
+    const categories = new Set<string>(vertical.categories);
+    const units = new Set<string>(vertical.units);
+    const brands = new Set<string>();
+    const hsnMap = new Map<string, { gstRate: number; sampleName: string }>();
+
+    for (const p of products) {
+      if (p.category?.trim()) categories.add(p.category.trim());
+      if (p.unit?.trim()) units.add(p.unit.trim());
+      if (p.brandOrSalt?.trim()) brands.add(p.brandOrSalt.trim());
+      if (p.hsnCode?.trim() && !hsnMap.has(p.hsnCode.trim())) {
+        hsnMap.set(p.hsnCode.trim(), { gstRate: p.gstRate, sampleName: p.name });
+      }
+    }
+    const hsnGstLookup = new Map<string, number>();
+    hsnMap.forEach((v, k) => hsnGstLookup.set(k.toLowerCase(), v.gstRate));
+    return {
+      allCategories: Array.from(categories),
+      allUnits: Array.from(units),
+      allBrands: Array.from(brands).sort((a, b) => a.localeCompare(b)),
+      hsnSuggestions: Array.from(hsnMap.entries()).map(([value, info]) => ({
+        value,
+        hint: `${info.gstRate}% GST · ${info.sampleName.slice(0, 20)}`,
+      })),
+      hsnGstLookup,
+    };
+  }, [products, vertical.categories, vertical.units]);
+
+  const productPickerOptions: SearchableOption[] = useMemo(() => {
+    return [...products]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((p) => ({
+        value: p.id,
+        label: p.name,
+        sublabel: [
+          p.sku,
+          p.category,
+          p.brandOrSalt,
+          `${p.stockQty} ${p.unit} avail.`,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta: formatCurrency(
+          voucherType === 'purchase' ? p.purchasePrice : p.sellingPrice,
+          store.currency
+        ),
+        metaTone: p.stockQty <= 0 ? 'rose' : p.stockQty <= p.minStockLevel ? 'amber' : 'emerald',
+        filterGroup: p.stockQty <= 0 ? 'out' : p.stockQty <= p.minStockLevel ? 'low' : 'in',
+        keywords: `${p.barcode} ${p.hsnCode} ${p.variantSpec}`,
+      }));
+  }, [products, voucherType, store.currency]);
+
+  const partyPickerOptions: SearchableOption[] = useMemo(() => {
+    const sorted = [...customers].sort((a, b) => a.name.localeCompare(b.name));
+    const walkinOpt: SearchableOption = {
+      value: 'walkin',
+      label: voucherType === 'purchase' ? 'Cash / Walk-in Supplier' : 'Walk-in Cash Customer',
+      sublabel: 'Direct cash or unlinked settlement',
+      filterGroup: 'always',
+    };
+    return [
+      walkinOpt,
+      ...sorted.map((c): SearchableOption => ({
+        value: c.id,
+        label: c.name,
+        sublabel: [
+          c.ledgerType === 'supplier' ? 'Supplier' : c.ledgerType === 'both' ? 'Both' : 'Customer',
+          c.phone,
+          c.gstin,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta:
+          Math.abs(c.outstandingBalance) > 0
+            ? `${formatCurrency(Math.abs(c.outstandingBalance), store.currency)} ${
+                c.outstandingBalance > 0 ? 'Dr' : 'Cr'
+              }`
+            : 'Settled',
+        metaTone: c.outstandingBalance > 0 ? 'amber' : c.outstandingBalance < 0 ? 'rose' : 'emerald',
+        filterGroup: c.ledgerType === 'both' ? 'always' : c.ledgerType,
+        keywords: `${c.email} ${c.address}`,
+      })),
+    ];
+  }, [customers, voucherType, store.currency]);
+
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = products.filter((p) => {
       if (posCategoryFilter !== 'all' && p.category !== posCategoryFilter) return false;
+      if (posBrandFilter !== 'all' && p.brandOrSalt !== posBrandFilter) return false;
       if (posStockFilter === 'in_stock' && p.stockQty <= 0) return false;
       if (posStockFilter === 'low_stock' && p.stockQty > p.minStockLevel) return false;
       if (!q) return true;
@@ -493,7 +586,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
     });
 
     return sorted.slice(0, 30);
-  }, [products, searchQuery, posCategoryFilter, posStockFilter, posSort, voucherType]);
+  }, [products, searchQuery, posCategoryFilter, posBrandFilter, posStockFilter, posSort, voucherType]);
 
   const computedLines: InvoiceLineItem[] = useMemo(() => {
     return cart.map((row) => {
@@ -955,7 +1048,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
               </button>
             )}
 
-          <div className="grid grid-cols-3 gap-2 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             <select
               aria-label="Category filter"
               value={posCategoryFilter}
@@ -963,8 +1056,19 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
               className="px-2 py-1.5 border border-slate-200 rounded-lg bg-white truncate"
             >
               <option value="all">All Categories</option>
-              {vertical.categories.map((c) => (
+              {existingCatalogMeta.allCategories.map((c) => (
                 <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+            <select
+              aria-label={`${vertical.brandOrSaltLabel} filter`}
+              value={posBrandFilter}
+              onChange={(e) => setPosBrandFilter(e.target.value)}
+              className="px-2 py-1.5 border border-slate-200 rounded-lg bg-white truncate"
+            >
+              <option value="all">All {vertical.brandOrSaltLabel}s</option>
+              {existingCatalogMeta.allBrands.map((b) => (
+                <option key={b} value={b}>{b}</option>
               ))}
             </select>
             <select
@@ -1141,19 +1245,27 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
 
           <div className="grid sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Party / Customer</label>
-              <select
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                {voucherType === 'purchase' ? 'Seller / Supplier' : 'Party / Customer'}
+              </label>
+              <SearchableSelect
                 value={customerId}
-                onChange={(e) => setCustomerId(e.target.value)}
-                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
-              >
-                <option value="walkin">Walk-in Cash Customer</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.ledgerType})
-                  </option>
-                ))}
-              </select>
+                onChange={(nextId) => {
+                  setCustomerId(nextId);
+                  if (nextId === 'walkin' && paymentMode === 'credit') {
+                    setPaymentMode('upi');
+                  }
+                }}
+                options={partyPickerOptions}
+                placeholder="Select customer / supplier..."
+                searchPlaceholder="Search party by name, phone, GSTIN..."
+                filterGroups={[
+                  { id: 'all', label: 'All Parties' },
+                  { id: 'customer', label: 'Customers' },
+                  { id: 'supplier', label: 'Suppliers' },
+                ]}
+                defaultFilterGroup={voucherType === 'purchase' ? 'supplier' : 'customer'}
+              />
             </div>
 
             <div>
@@ -1217,6 +1329,36 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                   />
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Quick-Add Existing Catalog Item */}
+          {products.length > 0 && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-slate-700 whitespace-nowrap">
+                Quick-Add Existing Item:
+              </span>
+              <SearchableSelect
+                value={quickAddProductId}
+                onChange={(pickedId) => {
+                  const prod = products.find((p) => p.id === pickedId);
+                  if (prod) {
+                    addProductToCart(prod);
+                    setScannerStatus(`Added ${prod.name} (${prod.sku})`);
+                  }
+                  setQuickAddProductId('');
+                }}
+                options={productPickerOptions}
+                placeholder="Search existing product by name, SKU, barcode, or brand to add..."
+                searchPlaceholder="Type item name, SKU, barcode, HSN..."
+                filterGroups={[
+                  { id: 'all', label: 'All SKUs' },
+                  { id: 'in', label: 'In Stock' },
+                  { id: 'low', label: 'Low Stock' },
+                  { id: 'out', label: 'Out of Stock' },
+                ]}
+                className="flex-1 min-w-[220px]"
+              />
             </div>
           )}
 
@@ -1651,6 +1793,37 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {products.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5 text-xs">
+                <span className="block font-semibold text-slate-700">
+                  Optional: Copy Details from Existing SKU
+                </span>
+                <SearchableSelect
+                  value=""
+                  onChange={(srcId) => {
+                    const src = products.find((p) => p.id === srcId);
+                    if (!src) return;
+                    setNewItemDraft((prev) => ({
+                      ...prev,
+                      name: prev.name.trim() ? prev.name : `${src.name} (Variant)`,
+                      category: src.category,
+                      unit: src.unit,
+                      purchasePrice: src.purchasePrice,
+                      sellingPrice: src.sellingPrice,
+                      mrp: src.mrp,
+                      gstRate: src.gstRate,
+                      hsnCode: src.hsnCode,
+                      minStockLevel: src.minStockLevel,
+                      brandOrSalt: src.brandOrSalt,
+                      variantSpec: src.variantSpec,
+                    }));
+                  }}
+                  options={productPickerOptions}
+                  placeholder="Pick an existing SKU to copy Category, Unit, HSN, GST% & Prices..."
+                  searchPlaceholder="Search existing SKUs..."
+                />
+              </div>
+            )}
             <div className="grid sm:grid-cols-2 gap-3 text-xs">
               <div className="sm:col-span-2">
                 <label className="block font-semibold text-slate-700 mb-1">Item Name *</label>
@@ -1682,7 +1855,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                   onChange={(e) => setNewItemDraft({ ...newItemDraft, category: e.target.value })}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
-                  {vertical.categories.map((c) => (
+                  {existingCatalogMeta.allCategories.map((c) => (
                     <option key={c} value={c}>{c}</option>
                   ))}
                 </select>
@@ -1706,7 +1879,7 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
                   onChange={(e) => setNewItemDraft({ ...newItemDraft, unit: e.target.value })}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
-                  {vertical.units.map((u) => (
+                  {existingCatalogMeta.allUnits.map((u) => (
                     <option key={u} value={u}>{u}</option>
                   ))}
                 </select>
@@ -1749,12 +1922,20 @@ export const PosBillingView: React.FC<PosBillingViewProps> = ({
               </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">HSN / SAC</label>
-                <input
-                  type="text"
+                <ExistingSuggestInput
                   maxLength={16}
                   value={newItemDraft.hsnCode}
-                  onChange={(e) => setNewItemDraft({ ...newItemDraft, hsnCode: e.target.value })}
-                  className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
+                  onChange={(val) => {
+                    const matchedGst = existingCatalogMeta.hsnGstLookup.get(val.trim().toLowerCase());
+                    setNewItemDraft((prev) => ({
+                      ...prev,
+                      hsnCode: val,
+                      gstRate: matchedGst !== undefined ? matchedGst : prev.gstRate,
+                    }));
+                  }}
+                  suggestions={existingCatalogMeta.hsnSuggestions}
+                  placeholder="Pick existing HSN or type..."
+                  inputClassName="px-3 py-2 font-mono border border-slate-200 rounded-lg bg-white"
                 />
               </div>
             </div>

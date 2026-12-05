@@ -13,6 +13,7 @@ import type {
 import { formatCurrency, getTodayInputDate, toInputDateValue } from '../utils/gstAndExport';
 import { getInvoiceDependencies } from '../utils/referentialIntegrity';
 import { ForeignKeyGuardModal } from './ForeignKeyGuardModal';
+import { SearchableSelect, type SearchableOption } from './SearchableSelect';
 
 interface EditableLine {
   productId: string;
@@ -82,6 +83,57 @@ export const BillEditModal: React.FC<BillEditModalProps> = ({
   const [addProductId, setAddProductId] = useState<string>(products[0]?.id ?? '');
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const partyOptions: SearchableOption[] = useMemo(() => {
+    const sorted = [...customers].sort((a, b) => a.name.localeCompare(b.name));
+    return [
+      {
+        value: 'walkin',
+        label: voucherType === 'purchase' ? 'Cash / Walk-in Supplier' : 'Walk-in Cash Customer',
+        sublabel: 'Direct cash or unlinked settlement',
+        filterGroup: 'always',
+      },
+      ...sorted.map((c): SearchableOption => ({
+        value: c.id,
+        label: c.name,
+        sublabel: [
+          c.ledgerType === 'supplier' ? 'Supplier' : c.ledgerType === 'both' ? 'Both' : 'Customer',
+          c.phone,
+          c.gstin,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta:
+          Math.abs(c.outstandingBalance) > 0
+            ? `${formatCurrency(Math.abs(c.outstandingBalance), store.currency)} ${
+                c.outstandingBalance > 0 ? 'Dr' : 'Cr'
+              }`
+            : 'Settled',
+        metaTone: c.outstandingBalance > 0 ? 'amber' : c.outstandingBalance < 0 ? 'rose' : 'emerald',
+        filterGroup: c.ledgerType === 'both' ? 'always' : c.ledgerType,
+        keywords: `${c.email} ${c.address}`,
+      })),
+    ];
+  }, [customers, voucherType, store.currency]);
+
+  const productOptions: SearchableOption[] = useMemo(() => {
+    return [...products]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((p) => ({
+        value: p.id,
+        label: p.name,
+        sublabel: [p.sku, p.category, `Stock: ${p.stockQty} ${p.unit}`]
+          .filter(Boolean)
+          .join(' · '),
+        meta: formatCurrency(
+          voucherType === 'purchase' ? p.purchasePrice : p.sellingPrice,
+          store.currency
+        ),
+        metaTone: p.stockQty <= 0 ? 'rose' : p.stockQty <= p.minStockLevel ? 'amber' : 'emerald',
+        filterGroup: p.stockQty <= 0 ? 'out' : p.stockQty <= p.minStockLevel ? 'low' : 'in',
+        keywords: `${p.barcode} ${p.hsnCode} ${p.brandOrSalt}`,
+      }));
+  }, [products, voucherType, store.currency]);
 
   const computedLines: InvoiceLineItem[] = useMemo(() => {
     return lines.map((row) => {
@@ -293,18 +345,24 @@ export const BillEditModal: React.FC<BillEditModalProps> = ({
 
           <div>
             <label className="block font-semibold text-slate-700 mb-1">Customer / Seller</label>
-            <select
+            <SearchableSelect
               value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-            >
-              <option value="walkin">Walk-in Cash Customer</option>
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.ledgerType})
-                </option>
-              ))}
-            </select>
+              onChange={(nextId) => {
+                setCustomerId(nextId);
+                if (nextId === 'walkin' && paymentMode === 'credit') {
+                  setPaymentMode('upi');
+                }
+              }}
+              options={partyOptions}
+              placeholder="Select customer / seller..."
+              searchPlaceholder="Search party by name, phone, GSTIN..."
+              filterGroups={[
+                { id: 'all', label: 'All Parties' },
+                { id: 'customer', label: 'Customers' },
+                { id: 'supplier', label: 'Suppliers' },
+              ]}
+              defaultFilterGroup={voucherType === 'purchase' ? 'supplier' : 'customer'}
+            />
           </div>
 
           <div>
@@ -381,23 +439,25 @@ export const BillEditModal: React.FC<BillEditModalProps> = ({
         {/* Add Product Line Control */}
         {products.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
-            <span className="font-semibold text-slate-700">Add Item to Bill:</span>
-            <select
+            <span className="font-semibold text-slate-700 whitespace-nowrap">Add Item to Bill:</span>
+            <SearchableSelect
               value={addProductId}
-              onChange={(e) => setAddProductId(e.target.value)}
-              className="flex-1 min-w-[200px] px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
-            >
-              {products.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.sku}) · Stock: {p.stockQty} {p.unit} ·{' '}
-                  {formatCurrency(voucherType === 'purchase' ? p.purchasePrice : p.sellingPrice, store.currency)}
-                </option>
-              ))}
-            </select>
+              onChange={(pickedId) => setAddProductId(pickedId)}
+              options={productOptions}
+              placeholder="Search existing product..."
+              searchPlaceholder="Filter product by name, SKU, barcode..."
+              filterGroups={[
+                { id: 'all', label: 'All SKUs' },
+                { id: 'in', label: 'In Stock' },
+                { id: 'low', label: 'Low Stock' },
+                { id: 'out', label: 'Out of Stock' },
+              ]}
+              className="flex-1 min-w-[220px]"
+            />
             <button
               type="button"
               onClick={handleAddLine}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg"
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               Add Line

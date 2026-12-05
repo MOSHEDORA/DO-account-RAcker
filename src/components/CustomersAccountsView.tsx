@@ -52,6 +52,11 @@ import {
   type PartyTimelineRow,
   type PrintTarget,
 } from './ReceiptPrintModal';
+import {
+  ExistingSuggestInput,
+  SearchableSelect,
+  type SearchableOption,
+} from './SearchableSelect';
 
 interface CustomersAccountsViewProps {
   mode: 'customers' | 'accounts';
@@ -205,6 +210,102 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
     () => customers.find((c) => c.id === selectedCustomerId) ?? null,
     [customers, selectedCustomerId]
   );
+
+  const existingAccountMeta = useMemo(() => {
+    const standardHeads = [
+      'Cash / Bank Received',
+      'Vendor / Party Payment',
+      'Shop Rent & Utilities',
+      'Staff Salary / Wages',
+      'Transport & Freight',
+      'Office / Misc Expense',
+      'Opening Balance Adjustment',
+    ];
+    const headCounts = new Map<string, number>();
+    for (const h of standardHeads) headCounts.set(h, 0);
+    for (const le of ledgerEntries) {
+      const h = le.accountHead?.trim();
+      if (h) headCounts.set(h, (headCounts.get(h) ?? 0) + 1);
+    }
+
+    const addressCounts = new Map<string, number>();
+    const notesCounts = new Map<string, number>();
+    for (const c of customers) {
+      if (c.address?.trim()) {
+        addressCounts.set(c.address.trim(), (addressCounts.get(c.address.trim()) ?? 0) + 1);
+      }
+      if (c.notes?.trim()) {
+        notesCounts.set(c.notes.trim(), (notesCounts.get(c.notes.trim()) ?? 0) + 1);
+      }
+    }
+
+    return {
+      accountHeadSuggestions: Array.from(headCounts.entries()).map(([value, count]) => ({
+        value,
+        hint: count > 0 ? `${count} entries` : 'Standard',
+      })),
+      addressSuggestions: Array.from(addressCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([value, count]) => ({ value, hint: `${count} party${count === 1 ? '' : 's'}` })),
+      notesSuggestions: Array.from(notesCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([value, count]) => ({ value, hint: `${count} used` })),
+      partyFilterSuggestions: [...customers]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((c) => ({
+          value: c.name,
+          hint: [
+            c.ledgerType === 'supplier' ? 'Seller' : c.ledgerType === 'both' ? 'Both' : 'Buyer',
+            c.phone,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        })),
+      productFilterSuggestions: [...products]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((p) => ({
+          value: p.name,
+          hint: `${p.sku} · ${p.stockQty} ${p.unit}`,
+        })),
+    };
+  }, [customers, products, ledgerEntries]);
+
+  const directPartyOptions: SearchableOption[] = useMemo(() => {
+    return [...customers]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((c): SearchableOption => ({
+        value: c.id,
+        label: c.name,
+        sublabel: [
+          c.ledgerType === 'supplier' ? 'Seller' : c.ledgerType === 'both' ? 'Both' : 'Buyer',
+          c.phone,
+          c.gstin,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta:
+          Math.abs(c.outstandingBalance) > 0
+            ? `${formatCurrency(Math.abs(c.outstandingBalance), store.currency)} ${
+                c.outstandingBalance > 0 ? 'Dr' : 'Cr'
+              }`
+            : 'Settled',
+        metaTone: c.outstandingBalance > 0 ? 'amber' : c.outstandingBalance < 0 ? 'rose' : 'emerald',
+        filterGroup: c.ledgerType === 'both' ? 'always' : c.ledgerType,
+        keywords: `${c.email} ${c.address}`,
+      }));
+  }, [customers, store.currency]);
+
+  const voucherPartyOptions: SearchableOption[] = useMemo(() => {
+    return [
+      {
+        value: '',
+        label: 'General Account',
+        sublabel: 'Cashbook / shop overhead without specific party',
+        filterGroup: 'always',
+      },
+      ...directPartyOptions,
+    ];
+  }, [directPartyOptions]);
 
   // Quick helper to match customer across invoices & ledger entries
   const findCustomerForInvoice = (inv: Invoice): Customer | null => {
@@ -1022,31 +1123,32 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
           </div>
           <div>
             <label className="block font-semibold text-slate-700 mb-1">Account Head *</label>
-            <input
-              type="text"
+            <ExistingSuggestInput
               required
               maxLength={80}
               value={voucherForm.accountHead}
-              onChange={(e) => setVoucherForm({ ...voucherForm, accountHead: e.target.value })}
-              className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+              onChange={(val) => setVoucherForm({ ...voucherForm, accountHead: val })}
+              suggestions={existingAccountMeta.accountHeadSuggestions}
+              placeholder="Select existing head or type new..."
+              inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
             />
           </div>
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
               Customer / Seller Party
             </label>
-            <select
+            <SearchableSelect
               value={voucherForm.partyId}
-              onChange={(e) => setVoucherForm({ ...voucherForm, partyId: e.target.value })}
-              className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-            >
-              <option value="">General Account</option>
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.ledgerType})
-                </option>
-              ))}
-            </select>
+              onChange={(nextId) => setVoucherForm({ ...voucherForm, partyId: nextId })}
+              options={voucherPartyOptions}
+              placeholder="Select party or General Account..."
+              searchPlaceholder="Filter existing customer / seller by name, phone..."
+              filterGroups={[
+                { id: 'all', label: 'All Parties' },
+                { id: 'customer', label: 'Customers' },
+                { id: 'supplier', label: 'Suppliers' },
+              ]}
+            />
           </div>
           <div>
             <label className="block font-semibold text-slate-700 mb-1">Amount *</label>
@@ -1110,6 +1212,30 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+        {!editingParty && customers.length > 0 && (
+          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5 text-xs">
+            <span className="block font-semibold text-slate-700">
+              Optional: Autofill Terms &amp; City from Existing Party
+            </span>
+            <SearchableSelect
+              value=""
+              onChange={(srcId) => {
+                const src = customers.find((c) => c.id === srcId);
+                if (!src) return;
+                setPartyForm((prev) => ({
+                  ...prev,
+                  ledgerType: src.ledgerType,
+                  creditLimit: src.creditLimit,
+                  address: prev.address.trim() ? prev.address : src.address,
+                  notes: prev.notes.trim() ? prev.notes : src.notes,
+                }));
+              }}
+              options={directPartyOptions}
+              placeholder="Pick an existing customer/supplier to copy type, credit limit & area..."
+              searchPlaceholder="Search existing parties..."
+            />
+          </div>
+        )}
         <div className="grid sm:grid-cols-2 gap-3 text-xs">
           <div className="sm:col-span-2">
             <label className="block font-semibold text-slate-700 mb-1">
@@ -1123,6 +1249,43 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
               onChange={(e) => setPartyForm({ ...partyForm, name: e.target.value })}
               className="w-full px-3 py-2 border border-slate-200 rounded-lg"
             />
+            {!editingParty &&
+              (partyForm.name.trim().length >= 2 ||
+                partyForm.phone.trim().length >= 4 ||
+                partyForm.gstin.trim().length >= 4) &&
+              (() => {
+                const nq = partyForm.name.trim().toLowerCase();
+                const pq = partyForm.phone.trim().toLowerCase();
+                const gq = partyForm.gstin.trim().toLowerCase();
+                const matches = customers
+                  .filter((c) => {
+                    if (nq.length >= 2 && c.name.toLowerCase().includes(nq)) return true;
+                    if (pq.length >= 4 && c.phone.toLowerCase().includes(pq)) return true;
+                    if (gq.length >= 4 && c.gstin.toLowerCase().includes(gq)) return true;
+                    return false;
+                  })
+                  .slice(0, 3);
+                if (matches.length === 0) return null;
+                return (
+                  <div className="mt-1.5 p-2 bg-amber-50/80 border border-amber-200 rounded-lg space-y-1">
+                    <div className="text-[11px] font-semibold text-amber-900">
+                      Matching existing party found — click to edit instead of creating duplicate:
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {matches.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => openEditParty(m)}
+                          className="px-2 py-1 text-[11px] font-medium bg-white hover:bg-amber-100 border border-amber-300 rounded text-amber-950"
+                        >
+                          Edit &ldquo;{m.name}&rdquo;{m.phone ? ` · ${m.phone}` : ''}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
           </div>
           <div>
             <label className="block font-semibold text-slate-700 mb-1">Ledger Type</label>
@@ -1200,23 +1363,25 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
             />
           </div>
           <div className="sm:col-span-2">
-            <label className="block font-semibold text-slate-700 mb-1">Address</label>
-            <input
-              type="text"
+            <label className="block font-semibold text-slate-700 mb-1">Address / City</label>
+            <ExistingSuggestInput
               maxLength={240}
               value={partyForm.address}
-              onChange={(e) => setPartyForm({ ...partyForm, address: e.target.value })}
-              className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+              onChange={(val) => setPartyForm({ ...partyForm, address: val })}
+              suggestions={existingAccountMeta.addressSuggestions}
+              placeholder="Pick existing city/area or type address..."
+              inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
             />
           </div>
           <div className="sm:col-span-2">
             <label className="block font-semibold text-slate-700 mb-1">Notes</label>
-            <input
-              type="text"
+            <ExistingSuggestInput
               maxLength={300}
               value={partyForm.notes}
-              onChange={(e) => setPartyForm({ ...partyForm, notes: e.target.value })}
-              className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+              onChange={(val) => setPartyForm({ ...partyForm, notes: val })}
+              suggestions={existingAccountMeta.notesSuggestions}
+              placeholder="Pick existing tag/note or type..."
+              inputClassName="px-3 py-2 border border-slate-200 rounded-lg bg-white"
             />
           </div>
           <div className="sm:col-span-2">
@@ -1343,28 +1508,24 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                 Back to Customer List
               </button>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 min-w-[260px]">
                 <label className="text-xs font-semibold text-slate-600 whitespace-nowrap">
-                  Customer:
+                  Party:
                 </label>
-                <select
-                  aria-label="Select Customer"
+                <SearchableSelect
+                  ariaLabel="Select Customer"
                   value={selectedCustomer.id}
-                  onChange={(e) => setSelectedCustomerId(e.target.value)}
-                  className="px-3 py-2 text-xs font-semibold border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                >
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} (
-                      {c.ledgerType === 'supplier'
-                        ? 'Seller'
-                        : c.ledgerType === 'customer'
-                        ? 'Buyer'
-                        : 'Both'}
-                      )
-                    </option>
-                  ))}
-                </select>
+                  onChange={(nextId) => setSelectedCustomerId(nextId)}
+                  options={directPartyOptions}
+                  placeholder="Switch party..."
+                  searchPlaceholder="Filter existing customer / seller..."
+                  filterGroups={[
+                    { id: 'all', label: 'All' },
+                    { id: 'customer', label: 'Buyers' },
+                    { id: 'supplier', label: 'Sellers' },
+                  ]}
+                  className="min-w-[230px]"
+                />
               </div>
             </div>
 
@@ -1914,21 +2075,22 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             {customers.length > 0 && (
-              <select
-                aria-label="Open Customer History"
+              <SearchableSelect
+                ariaLabel="Open Customer History"
                 value=""
-                onChange={(e) => {
-                  if (e.target.value) setSelectedCustomerId(e.target.value);
+                onChange={(pickedId) => {
+                  if (pickedId) setSelectedCustomerId(pickedId);
                 }}
-                className="px-3 py-2 text-xs font-medium border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-600"
-              >
-                <option value="">Inspect Customer History &amp; Receipts...</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+                options={directPartyOptions}
+                placeholder="Jump to Existing Customer / Seller History..."
+                searchPlaceholder="Filter existing parties by name, phone, GSTIN..."
+                filterGroups={[
+                  { id: 'all', label: 'All' },
+                  { id: 'customer', label: 'Buyers' },
+                  { id: 'supplier', label: 'Sellers' },
+                ]}
+                className="min-w-[260px]"
+              />
             )}
 
             {canManageParties && (
@@ -2302,12 +2464,12 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
               <label className="block font-semibold text-slate-600 mb-1">
                 Seller / Buyer Name
               </label>
-              <input
-                type="text"
+              <ExistingSuggestInput
                 value={accPartyFilter}
-                onChange={(e) => setAccPartyFilter(e.target.value)}
+                onChange={setAccPartyFilter}
+                suggestions={existingAccountMeta.partyFilterSuggestions}
                 placeholder="Customer, supplier, GSTIN..."
-                className="w-full px-2.5 py-2 border border-slate-200 rounded-lg"
+                inputClassName="px-2.5 py-2 border border-slate-200 rounded-lg bg-white"
               />
             </div>
 
@@ -2329,12 +2491,12 @@ export const CustomersAccountsView: React.FC<CustomersAccountsViewProps> = ({
                 <label className="block font-semibold text-slate-600 mb-1">
                   Product / SKU in Bill
                 </label>
-                <input
-                  type="text"
+                <ExistingSuggestInput
                   value={accProductFilter}
-                  onChange={(e) => setAccProductFilter(e.target.value)}
+                  onChange={setAccProductFilter}
+                  suggestions={existingAccountMeta.productFilterSuggestions}
                   placeholder="Product name, SKU, HSN..."
-                  className="w-full px-2.5 py-2 border border-slate-200 rounded-lg"
+                  inputClassName="px-2.5 py-2 border border-slate-200 rounded-lg bg-white"
                 />
               </div>
             )}

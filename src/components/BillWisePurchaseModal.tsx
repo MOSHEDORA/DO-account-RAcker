@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { PackagePlus, Plus, ReceiptText, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { PackagePlus, Plus, ReceiptText, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { VERTICAL_CONFIGS } from '../config/verticals';
 import { createInvoiceAtomic, createProductDraftId } from '../services/firestoreService';
 import type {
@@ -18,6 +18,11 @@ import {
   type ParsedAutoImportExisting,
   type ParsedAutoImportNew,
 } from './PurchaseAutoImportModal';
+import {
+  ExistingSuggestInput,
+  SearchableSelect,
+  type SearchableOption,
+} from './SearchableSelect';
 
 interface BillWisePurchaseModalProps {
   store: StoreProfile;
@@ -84,8 +89,7 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
   const [paymentMode, setPaymentMode] = useState<'cash' | 'upi' | 'card' | 'credit'>('upi');
   const [alterationNotes, setAlterationNotes] = useState('');
 
-  const [existingSearch, setExistingSearch] = useState('');
-  const [selectedExistingId, setSelectedExistingId] = useState<string>(products[0]?.id ?? '');
+  const [selectedExistingId, setSelectedExistingId] = useState<string>('');
   const [rows, setRows] = useState<BillPurchaseRow[]>([]);
   const [showAutoImportModal, setShowAutoImportModal] = useState(false);
   const [autoActionNotice, setAutoActionNotice] = useState<string | null>(null);
@@ -101,19 +105,85 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
     });
   }, [customers]);
 
-  const filteredCatalog = useMemo(() => {
-    const q = existingSearch.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.sku.toLowerCase().includes(q) ||
-        p.barcode.toLowerCase().includes(q)
-    );
-  }, [products, existingSearch]);
+  const supplierOptions: SearchableOption[] = useMemo(() => {
+    const walkinOpt: SearchableOption = {
+      value: 'walkin',
+      label: 'Cash / Walk-in Supplier',
+      sublabel: 'Direct cash or unlinked purchase',
+      filterGroup: 'always',
+    };
+    return [
+      walkinOpt,
+      ...sortedSuppliers.map((c): SearchableOption => ({
+        value: c.id,
+        label: c.name,
+        sublabel: [
+          c.ledgerType === 'supplier' ? 'Supplier' : c.ledgerType === 'both' ? 'Both' : 'Customer',
+          c.phone,
+          c.gstin,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta:
+          Math.abs(c.outstandingBalance) > 0
+            ? `${formatCurrency(Math.abs(c.outstandingBalance), store.currency)} ${
+                c.outstandingBalance > 0 ? 'Dr' : 'Cr'
+              }`
+            : 'Settled',
+        metaTone: c.outstandingBalance < 0 ? 'rose' : c.outstandingBalance > 0 ? 'amber' : 'emerald',
+        filterGroup: c.ledgerType === 'customer' ? 'customer' : 'supplier',
+        keywords: `${c.email} ${c.address}`,
+      })),
+    ];
+  }, [sortedSuppliers, store.currency]);
 
-  const addExistingItem = () => {
-    const prod = products.find((p) => p.id === selectedExistingId) ?? filteredCatalog[0];
+  const productOptions: SearchableOption[] = useMemo(() => {
+    return [...products]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((p) => ({
+        value: p.id,
+        label: p.name,
+        sublabel: [
+          p.sku,
+          p.category,
+          `Stock: ${p.stockQty} ${p.unit}`,
+          p.hsnCode ? `HSN ${p.hsnCode}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        meta: `Buy ${formatCurrency(p.purchasePrice, store.currency)}`,
+        metaTone: p.stockQty <= p.minStockLevel ? 'amber' : 'indigo',
+        filterGroup: p.stockQty <= p.minStockLevel ? 'low_stock' : 'in_stock',
+        keywords: `${p.barcode} ${p.brandOrSalt} ${p.variantSpec}`,
+      }));
+  }, [products, store.currency]);
+
+  const existingSuggestions = useMemo(() => {
+    const categories = new Set<string>(vertical.categories);
+    const units = new Set<string>(vertical.units);
+    const hsnMap = new Map<string, { gstRate: number; sampleName: string }>();
+    for (const p of products) {
+      if (p.category?.trim()) categories.add(p.category.trim());
+      if (p.unit?.trim()) units.add(p.unit.trim());
+      if (p.hsnCode?.trim() && !hsnMap.has(p.hsnCode.trim())) {
+        hsnMap.set(p.hsnCode.trim(), { gstRate: p.gstRate, sampleName: p.name });
+      }
+    }
+    const hsnGstLookup = new Map<string, number>();
+    hsnMap.forEach((v, k) => hsnGstLookup.set(k.toLowerCase(), v.gstRate));
+    return {
+      allCategories: Array.from(categories),
+      allUnits: Array.from(units),
+      hsnSuggestions: Array.from(hsnMap.entries()).map(([value, info]) => ({
+        value,
+        hint: `${info.gstRate}% GST · ${info.sampleName.slice(0, 20)}`,
+      })),
+      hsnGstLookup,
+    };
+  }, [products, vertical.categories, vertical.units]);
+
+  const addExistingItemById = (prodId: string) => {
+    const prod = products.find((p) => p.id === prodId);
     if (!prod) return;
 
     setRows((prev) => {
@@ -559,24 +629,24 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1">Seller / Supplier</label>
-              <select
+              <SearchableSelect
                 value={customerId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
+                onChange={(nextId) => {
                   setCustomerId(nextId);
                   if (nextId === 'walkin' && paymentMode === 'credit') {
                     setPaymentMode('upi');
                   }
                 }}
-                className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-              >
-                <option value="walkin">Cash / Walk-in Supplier</option>
-                {sortedSuppliers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.ledgerType})
-                  </option>
-                ))}
-              </select>
+                options={supplierOptions}
+                placeholder="Select supplier..."
+                searchPlaceholder="Filter suppliers by name, phone, GSTIN..."
+                filterGroups={[
+                  { id: 'all', label: 'All Parties' },
+                  { id: 'supplier', label: 'Suppliers' },
+                  { id: 'customer', label: 'Customers' },
+                ]}
+                defaultFilterGroup="supplier"
+              />
             </div>
 
             <div>
@@ -626,40 +696,33 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-                <div className="relative flex-1 min-w-[160px] max-w-xs">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={existingSearch}
-                    onChange={(e) => setExistingSearch(e.target.value)}
-                    placeholder="Filter existing stock SKU..."
-                    className="w-full pl-8 pr-2.5 py-2 border border-slate-200 rounded-lg bg-white"
-                  />
-                </div>
-                <select
+                <SearchableSelect
                   value={selectedExistingId}
-                  onChange={(e) => setSelectedExistingId(e.target.value)}
-                  className="flex-1 min-w-[200px] px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                >
-                  {filteredCatalog.length === 0 ? (
-                    <option value="">No matching stock items</option>
-                  ) : (
-                    filteredCatalog.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.sku}) · Stock: {p.stockQty} {p.unit} · Buy {formatCurrency(p.purchasePrice, store.currency)}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <button
-                  type="button"
-                  disabled={filteredCatalog.length === 0}
-                  onClick={addExistingItem}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Existing Item
-                </button>
+                  onChange={(pickedId) => {
+                    setSelectedExistingId(pickedId);
+                    if (pickedId) addExistingItemById(pickedId);
+                  }}
+                  options={productOptions}
+                  placeholder="Pick existing SKU to add to bill..."
+                  searchPlaceholder="Search existing items by name, SKU, HSN, brand..."
+                  filterGroups={[
+                    { id: 'all', label: 'All SKUs' },
+                    { id: 'low_stock', label: 'Low / Out of Stock' },
+                    { id: 'in_stock', label: 'In Stock' },
+                  ]}
+                  className="flex-1 min-w-[240px]"
+                  clearableToValue=""
+                />
+                {selectedExistingId && (
+                  <button
+                    type="button"
+                    onClick={() => addExistingItemById(selectedExistingId)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add +1 More
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -764,6 +827,37 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
 
                     {row.kind === 'new' ? (
                       <div className="grid sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+                        {products.length > 0 && (
+                          <div className="sm:col-span-2 lg:col-span-6 flex flex-wrap items-center gap-2 pb-1">
+                            <span className="text-[11px] font-semibold text-teal-900 whitespace-nowrap">
+                              Autofill from existing SKU:
+                            </span>
+                            <SearchableSelect
+                              value=""
+                              onChange={(srcId) => {
+                                const src = products.find((p) => p.id === srcId);
+                                if (!src) return;
+                                updateRow(row.rowKey, {
+                                  name: row.name.trim() ? row.name : `${src.name} (Variant)`,
+                                  category: src.category,
+                                  unit: src.unit,
+                                  unitPrice: src.purchasePrice,
+                                  sellingPrice: src.sellingPrice,
+                                  mrp: src.mrp,
+                                  gstRate: src.gstRate,
+                                  hsnCode: src.hsnCode,
+                                  minStockLevel: src.minStockLevel,
+                                  brandOrSalt: src.brandOrSalt,
+                                  variantSpec: src.variantSpec,
+                                });
+                              }}
+                              options={productOptions}
+                              placeholder="Optional: copy Category, HSN, GST%, Prices from existing item..."
+                              searchPlaceholder="Search existing SKU to copy..."
+                              className="flex-1 min-w-[240px] max-w-md"
+                            />
+                          </div>
+                        )}
                         <div className="lg:col-span-2">
                           <label className="block font-medium text-slate-600 mb-1">Item Name *</label>
                           <input
@@ -794,7 +888,7 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
                             onChange={(e) => updateRow(row.rowKey, { category: e.target.value })}
                             className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
                           >
-                            {vertical.categories.map((c) => (
+                            {existingSuggestions.allCategories.map((c) => (
                               <option key={c} value={c}>{c}</option>
                             ))}
                           </select>
@@ -806,19 +900,26 @@ export const BillWisePurchaseModal: React.FC<BillWisePurchaseModalProps> = ({
                             onChange={(e) => updateRow(row.rowKey, { unit: e.target.value })}
                             className="w-full px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white"
                           >
-                            {vertical.units.map((u) => (
+                            {existingSuggestions.allUnits.map((u) => (
                               <option key={u} value={u}>{u}</option>
                             ))}
                           </select>
                         </div>
                         <div>
                           <label className="block font-medium text-slate-600 mb-1">HSN Code</label>
-                          <input
-                            type="text"
+                          <ExistingSuggestInput
                             maxLength={16}
                             value={row.hsnCode}
-                            onChange={(e) => updateRow(row.rowKey, { hsnCode: e.target.value })}
-                            className="w-full px-2.5 py-1.5 font-mono border border-slate-200 rounded-lg bg-white"
+                            onChange={(val) => {
+                              const matchedGst = existingSuggestions.hsnGstLookup.get(val.trim().toLowerCase());
+                              updateRow(row.rowKey, {
+                                hsnCode: val,
+                                ...(matchedGst !== undefined ? { gstRate: matchedGst } : {}),
+                              });
+                            }}
+                            suggestions={existingSuggestions.hsnSuggestions}
+                            placeholder="HSN / SAC..."
+                            inputClassName="px-2.5 py-1.5 font-mono border border-slate-200 rounded-lg bg-white"
                           />
                         </div>
 
