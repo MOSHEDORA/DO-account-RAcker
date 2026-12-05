@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
@@ -7,6 +7,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  where,
 } from 'firebase/firestore';
 import {
   BarChart3,
@@ -18,13 +19,14 @@ import {
   Package,
   Plus,
   Receipt,
+  RefreshCw,
   ShieldCheck,
   Store,
   Users,
   WifiOff,
   X,
 } from 'lucide-react';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, forceCloudSync, googleProvider, handleFirestoreError, OperationType } from './firebase';
 import { resolveMemberPermissions } from './config/permissions';
 import { VERTICAL_THEMES } from './config/verticalThemes';
 import { VERTICAL_CONFIGS } from './config/verticals';
@@ -34,6 +36,7 @@ import {
   createStoreProfile,
   ensureUserProfile,
   joinExistingStore,
+  syncOwnedStoreMembership,
   updateStoreSettings,
   updateUserPreferences,
 } from './services/firestoreService';
@@ -90,41 +93,86 @@ function MainWorkspace() {
   const [members, setMembers] = useState<StoreMember[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationConfig[]>([]);
-  const [hasPendingWrites, setHasPendingWrites] = useState(false);
+  const [pendingByScope, setPendingByScope] = useState<Record<string, boolean>>({});
+  const [syncingNow, setSyncingNow] = useState(false);
+
+  const hasPendingWrites = useMemo(
+    () => Object.values(pendingByScope).some(Boolean),
+    [pendingByScope]
+  );
+
+  const setScopePending = useCallback((scope: string, pending: boolean) => {
+    setPendingByScope((prev) => (prev[scope] === pending ? prev : { ...prev, [scope]: pending }));
+  }, []);
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const lastRemoteActiveStoreRef = useRef<string | null>(null);
+  const preferredActiveStoreRef = useRef<string | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
       if (firebaseUser) {
-        await ensureUserProfile(lang);
+        try {
+          await ensureUserProfile(lang);
+        } catch {
+          // Will reconcile on subsequent snapshot / reconnect
+        }
       } else {
         setUserProfile(null);
         setMemberships([]);
         setMembershipsLoaded(false);
         setActiveStoreId(null);
         setStoreProfile(null);
+        setPendingByScope({});
+        lastRemoteActiveStoreRef.current = null;
+        preferredActiveStoreRef.current = null;
       }
     });
     return () => unsub();
   }, []);
 
-  // Listen to User Profile and Memberships
+  // Auto-flush and reconcile cloud sync when returning online or focusing tab across devices
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const triggerSync = () => {
+      if (navigator.onLine) {
+        void forceCloudSync();
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSync();
+      }
+    };
+    window.addEventListener('online', triggerSync);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', triggerSync);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [authReady, user]);
+
+  // Listen to User Profile, Memberships, and Owned Stores for full cross-device sync
   useEffect(() => {
     if (!authReady || !user) return;
 
     const unsubProfile = onSnapshot(
       doc(db, 'users', user.uid),
+      { includeMetadataChanges: true },
       (snap) => {
         if (snap.exists()) {
           const data = snap.data() as UserProfile;
           setUserProfile(data);
           if (data.preferredLang) setLang(data.preferredLang);
-          if (data.activeStoreId && !activeStoreId) {
-            setActiveStoreId(data.activeStoreId);
+          if (data.activeStoreId) {
+            preferredActiveStoreRef.current = data.activeStoreId;
+            if (data.activeStoreId !== lastRemoteActiveStoreRef.current) {
+              lastRemoteActiveStoreRef.current = data.activeStoreId;
+              setActiveStoreId(data.activeStoreId);
+            }
           }
         }
       },
@@ -133,20 +181,40 @@ function MainWorkspace() {
 
     const unsubMemberships = onSnapshot(
       collection(db, 'users', user.uid, 'memberships'),
+      { includeMetadataChanges: true },
       (snap) => {
         const list = snap.docs.map((d) => d.data() as UserMembership);
         setMemberships(list);
         setMembershipsLoaded(true);
         if (list.length > 0) {
-          setActiveStoreId((prev) => prev && list.some((m) => m.storeId === prev) ? prev : list[0].storeId);
+          setActiveStoreId((prev) => {
+            if (prev && list.some((m) => m.storeId === prev)) return prev;
+            const preferred = preferredActiveStoreRef.current;
+            if (preferred && list.some((m) => m.storeId === preferred)) return preferred;
+            return list[0].storeId;
+          });
         }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, `users/${user.uid}/memberships`)
     );
 
+    const unsubOwnedStores = onSnapshot(
+      query(collection(db, 'stores'), where('ownerId', '==', user.uid)),
+      (snap) => {
+        for (const d of snap.docs) {
+          const ownedStore = d.data() as StoreProfile;
+          void syncOwnedStoreMembership(ownedStore);
+        }
+      },
+      () => {
+        // Non-fatal fallback; membership listener remains primary
+      }
+    );
+
     return () => {
       unsubProfile();
       unsubMemberships();
+      unsubOwnedStores();
     };
   }, [authReady, user]);
 
@@ -154,6 +222,7 @@ function MainWorkspace() {
   useEffect(() => {
     if (!authReady || !user || !activeStoreId) return;
 
+    setPendingByScope({});
     const unsubs: Array<() => void> = [];
 
     unsubs.push(
@@ -161,7 +230,7 @@ function MainWorkspace() {
         doc(db, 'stores', activeStoreId),
         { includeMetadataChanges: true },
         (snap) => {
-          setHasPendingWrites(snap.metadata.hasPendingWrites);
+          setScopePending('store', snap.metadata.hasPendingWrites);
           if (snap.exists()) {
             setStoreProfile(snap.data() as StoreProfile);
           }
@@ -175,7 +244,7 @@ function MainWorkspace() {
         query(collection(db, 'stores', activeStoreId, 'products'), orderBy('name', 'asc')),
         { includeMetadataChanges: true },
         (snap) => {
-          setHasPendingWrites((prev) => prev || snap.metadata.hasPendingWrites);
+          setScopePending('products', snap.metadata.hasPendingWrites);
           setProducts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Product, 'id'>) })));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/products`)
@@ -185,7 +254,9 @@ function MainWorkspace() {
     unsubs.push(
       onSnapshot(
         query(collection(db, 'stores', activeStoreId, 'customers'), orderBy('name', 'asc')),
+        { includeMetadataChanges: true },
         (snap) => {
+          setScopePending('customers', snap.metadata.hasPendingWrites);
           setCustomers(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Customer, 'id'>) })));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/customers`)
@@ -194,10 +265,10 @@ function MainWorkspace() {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'stores', activeStoreId, 'invoices'), orderBy('createdAt', 'desc'), limit(200)),
+        query(collection(db, 'stores', activeStoreId, 'invoices'), orderBy('createdAt', 'desc'), limit(500)),
         { includeMetadataChanges: true },
         (snap) => {
-          setHasPendingWrites((prev) => prev || snap.metadata.hasPendingWrites);
+          setScopePending('invoices', snap.metadata.hasPendingWrites);
           setInvoices(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Invoice, 'id'>) })));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/invoices`)
@@ -206,8 +277,10 @@ function MainWorkspace() {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'stores', activeStoreId, 'ledgerEntries'), orderBy('createdAt', 'desc'), limit(200)),
+        query(collection(db, 'stores', activeStoreId, 'ledgerEntries'), orderBy('createdAt', 'desc'), limit(500)),
+        { includeMetadataChanges: true },
         (snap) => {
+          setScopePending('ledgerEntries', snap.metadata.hasPendingWrites);
           setLedgerEntries(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<LedgerEntry, 'id'>) })));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/ledgerEntries`)
@@ -217,7 +290,9 @@ function MainWorkspace() {
     unsubs.push(
       onSnapshot(
         collection(db, 'stores', activeStoreId, 'members'),
+        { includeMetadataChanges: true },
         (snap) => {
+          setScopePending('members', snap.metadata.hasPendingWrites);
           setMembers(snap.docs.map((d) => d.data() as StoreMember));
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/members`)
@@ -227,7 +302,7 @@ function MainWorkspace() {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [authReady, user, activeStoreId]);
+  }, [authReady, user, activeStoreId, setScopePending]);
 
   const activeMember = useMemo(
     () => members.find((m) => m.uid === user?.uid) ?? null,
@@ -252,14 +327,17 @@ function MainWorkspace() {
     if (activePermissions.viewAuditLogs) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'stores', activeStoreId, 'auditLogs'), orderBy('createdAt', 'desc'), limit(100)),
+          query(collection(db, 'stores', activeStoreId, 'auditLogs'), orderBy('createdAt', 'desc'), limit(200)),
+          { includeMetadataChanges: true },
           (snap) => {
+            setScopePending('auditLogs', snap.metadata.hasPendingWrites);
             setAuditLogs(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) })));
           },
           (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/auditLogs`)
         )
       );
     } else {
+      setScopePending('auditLogs', false);
       setAuditLogs([]);
     }
 
@@ -267,20 +345,32 @@ function MainWorkspace() {
       unsubs.push(
         onSnapshot(
           collection(db, 'stores', activeStoreId, 'integrations'),
+          { includeMetadataChanges: true },
           (snap) => {
+            setScopePending('integrations', snap.metadata.hasPendingWrites);
             setIntegrations(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<IntegrationConfig, 'id'>) })));
           },
           (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/integrations`)
         )
       );
     } else {
+      setScopePending('integrations', false);
       setIntegrations([]);
     }
 
     return () => {
       for (const u of unsubs) u();
     };
-  }, [authReady, user, activeStoreId, activePermissions.viewAuditLogs, activePermissions.manageIntegrations]);
+  }, [authReady, user, activeStoreId, activePermissions.viewAuditLogs, activePermissions.manageIntegrations, setScopePending]);
+
+  const handleSyncNow = async () => {
+    setSyncingNow(true);
+    try {
+      await forceCloudSync();
+    } finally {
+      setSyncingNow(false);
+    }
+  };
 
   const handleGoogleSignIn = async () => {
     setAuthBusy(true);
@@ -321,17 +411,23 @@ function MainWorkspace() {
     seedStarterData: boolean;
   }) => {
     const newId = await createStoreProfile(params);
+    preferredActiveStoreRef.current = newId;
+    lastRemoteActiveStoreRef.current = newId;
     setActiveStoreId(newId);
     setShowCreateStore(false);
   };
 
   const handleJoinStore = async (storeId: string) => {
     await joinExistingStore(storeId);
+    preferredActiveStoreRef.current = storeId;
+    lastRemoteActiveStoreRef.current = storeId;
     setActiveStoreId(storeId);
     setShowCreateStore(false);
   };
 
   const handleSwitchStore = async (storeId: string) => {
+    preferredActiveStoreRef.current = storeId;
+    lastRemoteActiveStoreRef.current = storeId;
     setActiveStoreId(storeId);
     await updateUserPreferences({ activeStoreId: storeId });
     setActiveTab('dashboard');
@@ -492,14 +588,26 @@ function MainWorkspace() {
         </nav>
 
         <div className="p-4 border-t border-slate-800/80 bg-slate-950/40 space-y-3 text-xs">
-          <div className="text-slate-400">
-            <div className="font-medium text-slate-100 truncate">{userProfile?.displayName || user.displayName}</div>
-            <div className="text-[11px] capitalize">
-              Role: <span className="text-slate-200 font-medium">{activeRole}</span> ·{' '}
-              <span className={isOnline ? (hasPendingWrites ? 'text-amber-400' : 'text-emerald-400') : 'text-amber-400'}>
-                {isOnline ? (hasPendingWrites ? t.pendingSync : t.syncedCloud) : 'Offline'}
-              </span>
+          <div className="flex items-start justify-between gap-2 text-slate-400">
+            <div className="min-w-0">
+              <div className="font-medium text-slate-100 truncate">{userProfile?.displayName || user.displayName}</div>
+              <div className="text-[11px] capitalize">
+                Role: <span className="text-slate-200 font-medium">{activeRole}</span> ·{' '}
+                <span className={isOnline ? (hasPendingWrites ? 'text-amber-400' : 'text-emerald-400') : 'text-amber-400'}>
+                  {isOnline ? (hasPendingWrites ? t.pendingSync : t.syncedCloud) : 'Offline'}
+                </span>
+              </div>
             </div>
+            <button
+              type="button"
+              disabled={!isOnline || syncingNow}
+              onClick={() => void handleSyncNow()}
+              title="Sync cloud data across devices"
+              aria-label="Sync cloud data across devices"
+              className="p-1.5 rounded-md bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white disabled:opacity-40 shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
+            </button>
           </div>
           <button
             type="button"
@@ -568,6 +676,7 @@ function MainWorkspace() {
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           {activeTab === 'dashboard' && (
             <DashboardView
+              key={storeProfile.storeId}
               store={storeProfile}
               role={activeRole}
               lang={lang}
@@ -584,6 +693,7 @@ function MainWorkspace() {
 
           {activeTab === 'pos' && (
             <PosBillingView
+              key={storeProfile.storeId}
               store={storeProfile}
               role={activeRole}
               permissions={activePermissions}
@@ -598,6 +708,7 @@ function MainWorkspace() {
 
           {activeTab === 'stock' && (
             <StockInventoryView
+              key={storeProfile.storeId}
               store={storeProfile}
               role={activeRole}
               permissions={activePermissions}
@@ -608,6 +719,7 @@ function MainWorkspace() {
 
           {(activeTab === 'customers' || activeTab === 'accounts') && (
             <CustomersAccountsView
+              key={`${storeProfile.storeId}_${activeTab}`}
               mode={activeTab}
               store={storeProfile}
               role={activeRole}
@@ -622,6 +734,7 @@ function MainWorkspace() {
 
           {(activeTab === 'gst' || activeTab === 'reports') && (
             <GstReportsView
+              key={`${storeProfile.storeId}_${activeTab}`}
               mode={activeTab}
               store={storeProfile}
               lang={lang}
@@ -633,6 +746,7 @@ function MainWorkspace() {
 
           {activeTab === 'admin' && (
             <AdminSecurityView
+              key={storeProfile.storeId}
               store={storeProfile}
               role={activeRole}
               permissions={activePermissions}
@@ -646,6 +760,8 @@ function MainWorkspace() {
               ledgerEntries={ledgerEntries}
               hasPendingWrites={hasPendingWrites}
               isOnline={isOnline}
+              onSyncNow={handleSyncNow}
+              syncingNow={syncingNow}
             />
           )}
         </main>

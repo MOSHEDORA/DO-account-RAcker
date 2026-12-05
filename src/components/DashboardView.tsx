@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -66,6 +66,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [editingWidgets, setEditingWidgets] = useState(false);
   const [draftWidgets, setDraftWidgets] = useState<WidgetId[]>(store.widgetConfig || vertical.defaultWidgets);
   const [savingWidgets, setSavingWidgets] = useState(false);
+
+  useEffect(() => {
+    if (!editingWidgets) {
+      setDraftWidgets(store.widgetConfig || vertical.defaultWidgets);
+    }
+  }, [store.storeId, store.widgetConfig, vertical.defaultWidgets, editingWidgets]);
 
   const canCustomize = role === 'owner' || role === 'manager';
 

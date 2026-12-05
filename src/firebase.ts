@@ -2,11 +2,13 @@ import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  waitForPendingWrites,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -86,6 +88,15 @@ export function handleFirestoreError(
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+export async function forceCloudSync(): Promise<void> {
+  try {
+    await enableNetwork(db);
+    await waitForPendingWrites(db);
+  } catch {
+    // Non-fatal if offline; Firestore persistent cache queues writes automatically
+  }
 }
 
 async function testConnection() {

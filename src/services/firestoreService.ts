@@ -249,6 +249,56 @@ export async function joinExistingStore(storeIdInput: string): Promise<void> {
   }
 }
 
+export async function syncOwnedStoreMembership(store: StoreProfile): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || store.ownerId !== user.uid) return;
+  try {
+    const memberRef = doc(db, 'stores', store.storeId, 'members', user.uid);
+    const membershipRef = doc(db, 'users', user.uid, 'memberships', store.storeId);
+    const [memberSnap, membershipSnap] = await Promise.all([getDoc(memberRef), getDoc(membershipRef)]);
+
+    const batch = writeBatch(db);
+    let hasWrites = false;
+
+    if (!memberSnap.exists()) {
+      batch.set(memberRef, {
+        uid: user.uid,
+        email: clampStr(user.email || '', 160),
+        displayName: clampStr(user.displayName || 'Store Owner', 100),
+        role: 'owner',
+        status: 'active',
+        addedBy: user.uid,
+        permissions: getDefaultPermissions('owner'),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      hasWrites = true;
+    }
+
+    if (!membershipSnap.exists()) {
+      batch.set(membershipRef, {
+        storeId: store.storeId,
+        storeName: clampStr(store.name, 100) || 'My Retail Store',
+        businessType: store.businessType,
+        role: 'owner',
+        createdAt: serverTimestamp(),
+      });
+      hasWrites = true;
+    } else if (membershipSnap.data()?.storeName !== store.name) {
+      batch.update(membershipRef, {
+        storeName: clampStr(store.name, 100) || 'My Retail Store',
+      });
+      hasWrites = true;
+    }
+
+    if (hasWrites) {
+      await batch.commit();
+    }
+  } catch {
+    // Non-fatal background membership reconciliation
+  }
+}
+
 export async function updateStoreSettings(
   storeId: string,
   updates: Partial<Pick<StoreProfile, 'name' | 'gstin' | 'stateCode' | 'currency' | 'address' | 'phone' | 'defaultTaxInclusive' | 'widgetConfig'>>,
@@ -281,6 +331,16 @@ export async function updateStoreSettings(
       createdAt: serverTimestamp(),
     });
     await batch.commit();
+
+    if (updates.name !== undefined) {
+      try {
+        await updateDoc(doc(db, 'users', user.uid, 'memberships', storeId), {
+          storeName: clampStr(updates.name, 100) || 'My Retail Store',
+        });
+      } catch {
+        // Non-fatal if membership index is already synced or missing
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `stores/${storeId}`);
   }
