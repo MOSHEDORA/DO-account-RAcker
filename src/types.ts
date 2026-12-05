@@ -29,6 +29,7 @@ export interface UserProfile {
 
 export interface UserMembership {
   storeId: string;
+  storeCode?: string;
   storeName: string;
   businessType: BusinessType;
   role: UserRole;
@@ -37,6 +38,7 @@ export interface UserMembership {
 
 export interface StoreProfile {
   storeId: string;
+  storeCode?: string;
   ownerId: string;
   name: string;
   businessType: BusinessType;
@@ -49,6 +51,15 @@ export interface StoreProfile {
   widgetConfig: WidgetId[];
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface StoreCodeLookup {
+  storeCode: string;
+  storeId: string;
+  storeName: string;
+  businessType: BusinessType;
+  ownerId: string;
+  createdAt?: unknown;
 }
 
 export interface MemberPermissions {
@@ -73,6 +84,56 @@ export interface StoreMember {
   permissions?: MemberPermissions;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
+export type AccessRequestKind = 'join_login' | 'member_add';
+export type AssignableRole = Exclude<UserRole, 'owner'>;
+
+export interface StoreAccessRequest {
+  id: string;
+  storeId: string;
+  storeCode?: string;
+  storeName: string;
+  requesterUid: string;
+  requesterEmail: string;
+  requesterDisplayName: string;
+  requestedRole: AssignableRole;
+  requestedPermissions?: MemberPermissions;
+  approvedRole?: AssignableRole;
+  approvedPermissions?: MemberPermissions;
+  requestKind: AccessRequestKind;
+  status: AccessRequestStatus;
+  message: string;
+  requestedByUid: string;
+  requestedByName: string;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface UserJoinRequest {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  businessType: BusinessType;
+  requestedRole: AssignableRole;
+  approvedRole?: AssignableRole;
+  status: AccessRequestStatus;
+  message: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface EmailApproval {
+  storeId: string;
+  email: string;
+  displayName: string;
+  role: AssignableRole;
+  permissions: MemberPermissions;
+  approvedBy: string;
+  createdAt?: unknown;
 }
 
 export interface Product {

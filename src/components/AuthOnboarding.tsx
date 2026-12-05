@@ -1,8 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   Building2,
   Check,
+  CheckCircle2,
+  Clock,
   Globe,
   KeyRound,
   Leaf,
@@ -10,12 +13,20 @@ import {
   ShieldCheck,
   Shirt,
   Store,
+  Trash2,
   Wrench,
+  XCircle,
 } from 'lucide-react';
 import { VERTICAL_THEMES } from '../config/verticalThemes';
 import { VERTICAL_CONFIGS } from '../config/verticals';
 import { SUPPORTED_LANGUAGES, useTranslations } from '../i18n/translations';
-import type { BusinessType, LanguageCode } from '../types';
+import { normalizeStoreCode, resolveStoreByCodeOrId } from '../services/firestoreService';
+import type {
+  AssignableRole,
+  BusinessType,
+  LanguageCode,
+  UserJoinRequest,
+} from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AuthScreenProps {
@@ -188,6 +199,10 @@ interface OnboardingProps {
   lang: LanguageCode;
   userEmail: string;
   userUid: string;
+  joinRequests: UserJoinRequest[];
+  initialJoinCode?: string;
+  hasExistingMemberships?: boolean;
+  onBackToWorkspace?: () => void;
   onCreateStore: (params: {
     name: string;
     businessType: BusinessType;
@@ -198,7 +213,18 @@ interface OnboardingProps {
     phone: string;
     defaultTaxInclusive: boolean;
   }) => Promise<void>;
-  onJoinStore: (storeId: string) => Promise<void>;
+  onRequestOrJoinStore: (params: {
+    codeOrId: string;
+    requestedRole: AssignableRole;
+    message: string;
+  }) => Promise<{
+    outcome: 'joined' | 'requested';
+    storeId: string;
+    storeCode: string;
+    storeName: string;
+  }>;
+  onEnterApprovedStore: (storeId: string) => Promise<void>;
+  onDismissJoinRequest: (storeId: string) => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
@@ -213,12 +239,20 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
   lang,
   userEmail,
   userUid,
+  joinRequests,
+  initialJoinCode = '',
+  hasExistingMemberships = false,
+  onBackToWorkspace,
   onCreateStore,
-  onJoinStore,
+  onRequestOrJoinStore,
+  onEnterApprovedStore,
+  onDismissJoinRequest,
   onSignOut,
 }) => {
   const t = useTranslations(lang);
-  const [mode, setMode] = useState<'create' | 'join'>('create');
+  const [mode, setMode] = useState<'create' | 'join'>(
+    initialJoinCode || joinRequests.length > 0 ? 'join' : 'create'
+  );
   const [businessType, setBusinessType] = useState<BusinessType>('medical_shop');
   const [name, setName] = useState('');
   const [gstin, setGstin] = useState('');
@@ -227,9 +261,52 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [defaultTaxInclusive, setDefaultTaxInclusive] = useState(false);
-  const [joinStoreId, setJoinStoreId] = useState('');
+
+  const [joinCodeOrId, setJoinCodeOrId] = useState(initialJoinCode);
+  const [requestedRole, setRequestedRole] = useState<AssignableRole>('cashier');
+  const [requestNote, setRequestNote] = useState('');
+  const [resolvedPreview, setResolvedPreview] = useState<{
+    storeId: string;
+    storeCode: string;
+    storeName: string;
+    businessType: BusinessType | null;
+  } | null>(null);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialJoinCode) {
+      setMode('join');
+      setJoinCodeOrId(initialJoinCode);
+    }
+  }, [initialJoinCode]);
+
+  useEffect(() => {
+    const trimmed = joinCodeOrId.trim();
+    if (!trimmed || trimmed.length < 4 || trimmed.startsWith('store_')) {
+      setResolvedPreview(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void resolveStoreByCodeOrId(trimmed)
+        .then((res) => {
+          if (res.matchedBy === 'code' && res.storeName) {
+            setResolvedPreview({
+              storeId: res.storeId,
+              storeCode: res.storeCode,
+              storeName: res.storeName,
+              businessType: res.businessType,
+            });
+          } else {
+            setResolvedPreview(null);
+          }
+        })
+        .catch(() => setResolvedPreview(null));
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [joinCodeOrId]);
 
   const handleSubmitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -239,6 +316,7 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
     }
     setSubmitting(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       await onCreateStore({
         name: name.trim(),
@@ -259,16 +337,28 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
 
   const handleSubmitJoin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!joinStoreId.trim()) {
-      setError('Enter the Store ID provided by your store owner.');
+    if (!joinCodeOrId.trim()) {
+      setError('Enter the Easy Store Code (e.g. MED-4K8P) shared by your store Admin.');
       return;
     }
     setSubmitting(true);
     setError(null);
+    setSuccessMsg(null);
     try {
-      await onJoinStore(joinStoreId.trim());
+      const res = await onRequestOrJoinStore({
+        codeOrId: joinCodeOrId.trim(),
+        requestedRole,
+        message: requestNote.trim(),
+      });
+      if (res.outcome === 'requested') {
+        const label = res.storeCode ? `${res.storeName} (${res.storeCode})` : res.storeName;
+        setSuccessMsg(
+          `Access request sent to Admin for ${label}. Once Admin approves, your access unlocks automatically across all your devices.`
+        );
+        setRequestNote('');
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to join store');
+      setError(err instanceof Error ? err.message : 'Unable to send store access request');
     } finally {
       setSubmitting(false);
     }
@@ -282,16 +372,31 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
           <div>
             <div className="text-xs font-medium text-slate-500">
-              Signed in as <span className="text-slate-800 font-semibold">{userEmail}</span> · UID: <span className="font-mono text-indigo-700">{userUid}</span>
+              Signed in as <span className="text-slate-800 font-semibold">{userEmail}</span> · UID:{' '}
+              <span className="font-mono text-indigo-700">{userUid}</span>
             </div>
             <h1 className="text-2xl font-bold text-slate-900 mt-1">{t.createStoreTitle}</h1>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {hasExistingMemberships && onBackToWorkspace && (
+              <button
+                type="button"
+                onClick={onBackToWorkspace}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 border border-slate-200 bg-white rounded-lg whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to Workspace
+              </button>
+            )}
             <div className="flex items-center p-1 bg-slate-200/80 rounded-lg">
               <button
                 type="button"
-                onClick={() => { setMode('create'); setError(null); }}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                onClick={() => {
+                  setMode('create');
+                  setError(null);
+                  setSuccessMsg(null);
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   mode === 'create' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -299,18 +404,22 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => { setMode('join'); setError(null); }}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                onClick={() => {
+                  setMode('join');
+                  setError(null);
+                  setSuccessMsg(null);
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   mode === 'join' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Join Team Store
+                Join Team Store{joinRequests.length > 0 ? ` (${joinRequests.length})` : ''}
               </button>
             </div>
             <button
               type="button"
               onClick={() => void onSignOut()}
-              className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-lg"
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 bg-white rounded-lg whitespace-nowrap shrink-0"
             >
               {t.signOut}
             </button>
@@ -320,6 +429,11 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
         {error && (
           <div className="mb-6 p-3.5 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
             {error}
+          </div>
+        )}
+        {successMsg && (
+          <div className="mb-6 p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-sm text-emerald-800">
+            {successMsg}
           </div>
         )}
 
@@ -474,38 +588,174 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
             </div>
           </form>
         ) : (
-          <form onSubmit={(e) => void handleSubmitJoin(e)} className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 max-w-xl space-y-5">
-            <div className="flex items-center gap-2.5 text-slate-900 font-semibold">
-              <KeyRound className="w-4 h-4 text-teal-700" />
-              <span>Join an Existing Store Team</span>
+          <div className="grid lg:grid-cols-12 gap-6 items-start">
+            <form onSubmit={(e) => void handleSubmitJoin(e)} className="lg:col-span-7 bg-white border border-slate-200 border-t-[3px] border-t-teal-600 rounded-xl p-6 sm:p-8 space-y-5 shadow-xs">
+              <div className="flex items-center gap-2.5 text-slate-900 font-semibold">
+                <KeyRound className="w-4 h-4 text-teal-700" />
+                <span>Request Access to an Existing Store</span>
+              </div>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Enter the short <strong className="text-slate-900">Easy Store Code</strong> (e.g. <span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">MED-4K8P</span>) or Store ID from your Admin. Your request will go straight to the Admin for approval.
+              </p>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="join-store-id">
+                  Easy Store Code or Store ID *
+                </label>
+                <input
+                  id="join-store-id"
+                  type="text"
+                  required
+                  value={joinCodeOrId}
+                  onChange={(e) => setJoinCodeOrId(e.target.value)}
+                  onBlur={() => {
+                    if (joinCodeOrId.trim() && !joinCodeOrId.trim().startsWith('store_')) {
+                      setJoinCodeOrId(normalizeStoreCode(joinCodeOrId));
+                    }
+                  }}
+                  placeholder="MED-4K8P (or store_...)"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                />
+                {resolvedPreview && (
+                  <div className="mt-2 p-2.5 bg-teal-50 border border-teal-200 rounded-lg text-xs text-teal-900 flex items-center justify-between gap-2">
+                    <span>
+                      Matched Store: <strong>{resolvedPreview.storeName}</strong>
+                      {resolvedPreview.businessType ? ` · ${VERTICAL_CONFIGS[resolvedPreview.businessType].shortLabel}` : ''}
+                    </span>
+                    <span className="font-mono font-semibold text-teal-800">{resolvedPreview.storeCode}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="join-role">
+                    Requested Role
+                  </label>
+                  <select
+                    id="join-role"
+                    value={requestedRole}
+                    onChange={(e) => setRequestedRole(e.target.value as AssignableRole)}
+                    className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  >
+                    <option value="cashier">Cashier (POS Billing &amp; Parties)</option>
+                    <option value="manager">Manager (Stock, Bills &amp; Reports)</option>
+                    <option value="accountant">Accountant (GST, Daybook &amp; Audit)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="join-note">
+                    Note for Admin (Optional)
+                  </label>
+                  <input
+                    id="join-note"
+                    type="text"
+                    maxLength={240}
+                    value={requestNote}
+                    onChange={(e) => setRequestNote(e.target.value)}
+                    placeholder="e.g. Evening counter billing staff"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full sm:w-auto px-5 py-2.5 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                {submitting ? 'Sending Request...' : 'Send Access Request to Admin'}
+              </button>
+            </form>
+
+            <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xs">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  My Access Requests ({joinRequests.length})
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Updates live across all your devices once Admin approves.
+                </p>
+              </div>
+
+              {joinRequests.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg px-4">
+                  No pending store requests yet. Enter a store&apos;s Easy Store Code on the left to request access.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {joinRequests.map((req) => (
+                    <div key={req.storeId} className="py-3.5 space-y-2 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 truncate">{req.storeName}</div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {req.storeCode ? `Code: ${req.storeCode}` : req.storeId} · Requested: {req.requestedRole}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void onDismissJoinRequest(req.storeId)}
+                          className="p-1 text-slate-400 hover:text-rose-600 rounded shrink-0"
+                          title="Remove request"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {req.message && (
+                        <div className="text-[11px] text-slate-600 bg-slate-50 px-2.5 py-1.5 rounded">
+                          &ldquo;{req.message}&rdquo;
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        {req.status === 'pending' && (
+                          <span className="inline-flex items-center gap-1.5 text-amber-700 font-semibold">
+                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                            Pending Admin Approval
+                          </span>
+                        )}
+                        {req.status === 'approved' && (
+                          <>
+                            <span className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              Approved ({req.approvedRole || req.requestedRole})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void onEnterApprovedStore(req.storeId)}
+                              className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md whitespace-nowrap shrink-0"
+                            >
+                              Enter Store
+                            </button>
+                          </>
+                        )}
+                        {req.status === 'rejected' && (
+                          <>
+                            <span className="inline-flex items-center gap-1.5 text-rose-700 font-semibold">
+                              <XCircle className="w-3.5 h-3.5 shrink-0" />
+                              Declined by Admin
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setJoinCodeOrId(req.storeCode || req.storeId)}
+                              className="px-2.5 py-1 text-xs font-medium border border-slate-200 rounded hover:bg-slate-50 whitespace-nowrap shrink-0"
+                            >
+                              Request Again
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <p className="text-sm text-slate-600">
-              Share your UID (<span className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">{userUid}</span>) with your store owner so they can assign your role (Manager, Cashier, or Accountant), then paste the Store ID below.
-            </p>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5" htmlFor="join-store-id">
-                Store ID
-              </label>
-              <input
-                id="join-store-id"
-                type="text"
-                required
-                value={joinStoreId}
-                onChange={(e) => setJoinStoreId(e.target.value)}
-                placeholder="store_1764..."
-                className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="px-5 py-2.5 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors"
-            >
-              {submitting ? 'Verifying Access...' : 'Connect to Store'}
-            </button>
-          </form>
+          </div>
         )}
       </div>
     </div>
   );
 };
+

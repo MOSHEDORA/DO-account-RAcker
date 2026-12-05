@@ -12,14 +12,18 @@ import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { getDefaultPermissions } from '../config/permissions';
 import { VERTICAL_CONFIGS } from '../config/verticals';
 import type {
+  AssignableRole,
   BusinessType,
   Customer,
+  EmailApproval,
   IntegrationConfig,
   Invoice,
   LanguageCode,
   LedgerEntry,
   MemberPermissions,
   Product,
+  StoreAccessRequest,
+  StoreCodeLookup,
   StoreMember,
   StoreProfile,
   UserRole,
@@ -39,6 +43,117 @@ function clampNum(value: number | undefined | null, min = 0): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return min;
   return Math.max(min, n);
+}
+
+const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+const BUSINESS_CODE_PREFIX: Record<BusinessType, string> = {
+  vegetable_market: 'VEG',
+  medical_shop: 'MED',
+  hardware_store: 'HRD',
+  clothing_boutique: 'CLT',
+};
+
+export function normalizeStoreCode(raw: string): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^A-Z0-9-]/g, '');
+  if (/^[A-Z]{3}[2-9A-Z]{4}$/.test(cleaned)) {
+    return `${cleaned.slice(0, 3)}-${cleaned.slice(3)}`;
+  }
+  return cleaned;
+}
+
+function deriveCodePrefix(businessType: BusinessType, storeName?: string): string {
+  const letters = String(storeName ?? '')
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '');
+  if (letters.length >= 3) {
+    return letters.slice(0, 3);
+  }
+  return BUSINESS_CODE_PREFIX[businessType] || 'STR';
+}
+
+function randomCodeSuffix(len = 4): string {
+  let out = '';
+  for (let i = 0; i < len; i += 1) {
+    out += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+  }
+  return out;
+}
+
+async function allocateUniqueStoreCode(businessType: BusinessType, storeName?: string): Promise<string> {
+  const prefix = deriveCodePrefix(businessType, storeName);
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const candidate = `${prefix}-${randomCodeSuffix(attempt < 4 ? 4 : 5)}`;
+    try {
+      const snap = await getDoc(doc(db, 'storeCodes', candidate));
+      if (!snap.exists()) return candidate;
+    } catch {
+      return candidate;
+    }
+  }
+  return `${prefix}-${randomCodeSuffix(6)}`;
+}
+
+function sanitizePermissions(perms: MemberPermissions): MemberPermissions {
+  return {
+    createBills: Boolean(perms.createBills),
+    editBills: Boolean(perms.editBills),
+    deleteBills: Boolean(perms.deleteBills),
+    adjustStock: Boolean(perms.adjustStock),
+    manageProducts: Boolean(perms.manageProducts),
+    manageParties: Boolean(perms.manageParties),
+    manageAccounts: Boolean(perms.manageAccounts),
+    viewAuditLogs: Boolean(perms.viewAuditLogs),
+    manageIntegrations: Boolean(perms.manageIntegrations),
+  };
+}
+
+export async function resolveStoreByCodeOrId(input: string): Promise<{
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  businessType: BusinessType | null;
+  matchedBy: 'code' | 'id';
+}> {
+  const raw = clampStr(input, 128);
+  if (!raw) {
+    throw new Error('Please enter an Easy Store Code or Store ID.');
+  }
+  const normalizedCode = normalizeStoreCode(raw);
+
+  if (normalizedCode.length >= 4 && normalizedCode.length <= 24 && /^[A-Z0-9_-]+$/.test(normalizedCode)) {
+    try {
+      const codeSnap = await getDoc(doc(db, 'storeCodes', normalizedCode));
+      if (codeSnap.exists()) {
+        const data = codeSnap.data() as StoreCodeLookup;
+        return {
+          storeId: data.storeId,
+          storeCode: data.storeCode,
+          storeName: data.storeName,
+          businessType: data.businessType,
+          matchedBy: 'code',
+        };
+      }
+    } catch {
+      // Fallback to Store ID matching below
+    }
+  }
+
+  if (!/^[a-zA-Z0-9_-]+$/.test(raw)) {
+    throw new Error('Store Code or Store ID may only contain letters, numbers, hyphens, or underscores.');
+  }
+
+  return {
+    storeId: raw,
+    storeCode: '',
+    storeName: '',
+    businessType: null,
+    matchedBy: 'id',
+  };
 }
 
 export async function ensureUserProfile(preferredLang: LanguageCode = 'en'): Promise<void> {
@@ -97,11 +212,13 @@ export async function createStoreProfile(params: {
   const storeId = makeSafeId('store');
   const vertical = VERTICAL_CONFIGS[params.businessType];
   const cleanName = clampStr(params.name, 100) || 'My Retail Store';
+  const storeCode = await allocateUniqueStoreCode(params.businessType, cleanName);
 
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'stores', storeId), {
       storeId,
+      storeCode,
       ownerId: user.uid,
       name: cleanName,
       businessType: params.businessType,
@@ -114,6 +231,15 @@ export async function createStoreProfile(params: {
       widgetConfig: vertical.defaultWidgets,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'storeCodes', storeCode), {
+      storeCode,
+      storeId,
+      storeName: cleanName,
+      businessType: params.businessType,
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
     });
 
     batch.set(doc(db, 'stores', storeId, 'members', user.uid), {
@@ -130,6 +256,7 @@ export async function createStoreProfile(params: {
 
     batch.set(doc(db, 'users', user.uid, 'memberships', storeId), {
       storeId,
+      storeCode,
       storeName: cleanName,
       businessType: params.businessType,
       role: 'owner',
@@ -150,7 +277,7 @@ export async function createStoreProfile(params: {
       action: 'STORE_CREATED',
       entityType: 'store',
       entityId: storeId,
-      summary: clampStr(`Created ${vertical.shortLabel} store "${cleanName}"`, 300),
+      summary: clampStr(`Created ${vertical.shortLabel} store "${cleanName}" (Code: ${storeCode})`, 300),
       createdAt: serverTimestamp(),
     });
 
@@ -160,43 +287,550 @@ export async function createStoreProfile(params: {
   }
 }
 
-export async function joinExistingStore(storeIdInput: string): Promise<void> {
+export async function ensureStoreCode(store: StoreProfile): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  const canEdit =
+    store.ownerId === user.uid ||
+    (user.emailVerified && user.email?.toLowerCase() === 'pauljoshidoddi0@gmail.com');
+  if (!canEdit) return store.storeCode ?? null;
+
+  try {
+    const code = store.storeCode || (await allocateUniqueStoreCode(store.businessType, store.name));
+    const codeRef = doc(db, 'storeCodes', code);
+    const codeSnap = await getDoc(codeRef);
+
+    const batch = writeBatch(db);
+    let hasWrites = false;
+
+    if (!store.storeCode) {
+      batch.update(doc(db, 'stores', store.storeId), {
+        storeCode: code,
+        updatedAt: serverTimestamp(),
+      });
+      hasWrites = true;
+    }
+
+    if (!codeSnap.exists()) {
+      batch.set(codeRef, {
+        storeCode: code,
+        storeId: store.storeId,
+        storeName: clampStr(store.name, 100) || 'My Retail Store',
+        businessType: store.businessType,
+        ownerId: store.ownerId,
+        createdAt: serverTimestamp(),
+      });
+      hasWrites = true;
+    }
+
+    if (hasWrites) {
+      await batch.commit();
+    }
+    return code;
+  } catch {
+    return store.storeCode ?? null;
+  }
+}
+
+export async function regenerateStoreCode(store: StoreProfile, actorRole: UserRole): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required');
-  const storeId = clampStr(storeIdInput, 128);
-  if (!/^[a-zA-Z0-9_-]+$/.test(storeId)) {
-    throw new Error('Invalid Store ID format');
+  const newCode = await allocateUniqueStoreCode(store.businessType, store.name);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'storeCodes', newCode), {
+      storeCode: newCode,
+      storeId: store.storeId,
+      storeName: clampStr(store.name, 100) || 'My Retail Store',
+      businessType: store.businessType,
+      ownerId: store.ownerId,
+      createdAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'stores', store.storeId), {
+      storeCode: newCode,
+      updatedAt: serverTimestamp(),
+    });
+    if (store.storeCode && store.storeCode !== newCode) {
+      batch.delete(doc(db, 'storeCodes', store.storeCode));
+    }
+    batch.set(doc(db, 'stores', store.storeId, 'auditLogs', makeSafeId('log')), {
+      storeId: store.storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'Owner', 100),
+      actorRole,
+      action: 'STORE_CODE_UPDATED',
+      entityType: 'store',
+      entityId: store.storeId,
+      summary: clampStr(`Updated Easy Store Code to ${newCode}`, 300),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    try {
+      await updateDoc(doc(db, 'users', user.uid, 'memberships', store.storeId), {
+        storeCode: newCode,
+      });
+    } catch {
+      // Non-fatal membership index code sync
+    }
+    return newCode;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${store.storeId}`);
   }
+}
+
+async function activateVerifiedMemberSession(
+  storeId: string,
+  memberRole: UserRole
+): Promise<StoreProfile> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const storeSnap = await getDoc(doc(db, 'stores', storeId));
+  if (!storeSnap.exists()) {
+    throw new Error('Store not found.');
+  }
+  const storeData = storeSnap.data() as StoreProfile;
+  const membershipRef = doc(db, 'users', user.uid, 'memberships', storeId);
+  const membershipSnap = await getDoc(membershipRef);
+
+  if (membershipSnap.exists()) {
+    await updateDoc(membershipRef, {
+      ...(storeData.storeCode ? { storeCode: storeData.storeCode } : {}),
+      storeName: clampStr(storeData.name, 100),
+      businessType: storeData.businessType,
+      role: memberRole,
+    });
+  } else {
+    await setDoc(membershipRef, {
+      storeId,
+      ...(storeData.storeCode ? { storeCode: storeData.storeCode } : {}),
+      storeName: clampStr(storeData.name, 100),
+      businessType: storeData.businessType,
+      role: memberRole,
+      createdAt: serverTimestamp(),
+    });
+  }
+  await updateUserPreferences({ activeStoreId: storeId });
+  return storeData;
+}
+
+async function tryClaimEmailApproval(storeId: string): Promise<StoreMember | null> {
+  const user = auth.currentUser;
+  if (!user || !user.email) return null;
+  const cleanEmail = user.email.trim().toLowerCase();
+  const approvalRef = doc(db, 'stores', storeId, 'emailApprovals', cleanEmail);
+  try {
+    const approvalSnap = await getDoc(approvalRef);
+    if (!approvalSnap.exists()) return null;
+    const approval = approvalSnap.data() as EmailApproval;
+    const memberRef = doc(db, 'stores', storeId, 'members', user.uid);
+    const displayName = clampStr(user.displayName || approval.displayName || cleanEmail, 100);
+    const perms = sanitizePermissions(approval.permissions);
+
+    await setDoc(memberRef, {
+      uid: user.uid,
+      email: cleanEmail,
+      displayName,
+      role: approval.role,
+      status: 'active',
+      addedBy: approval.approvedBy,
+      permissions: perms,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      await deleteDoc(approvalRef);
+    } catch {
+      // Non-fatal cleanup
+    }
+
+    return {
+      uid: user.uid,
+      email: cleanEmail,
+      displayName,
+      role: approval.role,
+      status: 'active',
+      addedBy: approval.approvedBy,
+      permissions: perms,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function joinExistingStore(storeCodeOrIdInput: string): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+  const resolved = await resolveStoreByCodeOrId(storeCodeOrIdInput);
+  const storeId = resolved.storeId;
 
   try {
     const memberSnap = await getDoc(doc(db, 'stores', storeId, 'members', user.uid));
-    if (!memberSnap.exists()) {
-      throw new Error('Your UID has not been granted access to this Store ID yet. Ask the store owner to add your UID in Team & Access Control.');
+    let memberData: StoreMember | null = memberSnap.exists() ? (memberSnap.data() as StoreMember) : null;
+
+    if (!memberData) {
+      memberData = await tryClaimEmailApproval(storeId);
     }
-    const memberData = memberSnap.data() as StoreMember;
+
+    if (!memberData) {
+      throw new Error('Access has not been approved yet. Submit an Access Request below so Admin can approve your account.');
+    }
     if (memberData.status !== 'active') {
       throw new Error('Your access to this store is currently revoked.');
     }
 
-    const storeSnap = await getDoc(doc(db, 'stores', storeId));
-    if (!storeSnap.exists()) {
-      throw new Error('Store not found.');
-    }
-    const storeData = storeSnap.data() as StoreProfile;
-
-    await setDoc(doc(db, 'users', user.uid, 'memberships', storeId), {
-      storeId,
-      storeName: clampStr(storeData.name, 100),
-      businessType: storeData.businessType,
-      role: memberData.role,
-      createdAt: serverTimestamp(),
-    });
-    await updateUserPreferences({ activeStoreId: storeId });
+    await activateVerifiedMemberSession(storeId, memberData.role);
+    return storeId;
   } catch (error) {
     if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
       throw error;
     }
     handleFirestoreError(error, OperationType.GET, `stores/${storeId}/members/${user.uid}`);
+  }
+}
+
+export async function requestStoreAccess(params: {
+  codeOrId: string;
+  requestedRole: AssignableRole;
+  message: string;
+}): Promise<{
+  outcome: 'joined' | 'requested';
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const resolved = await resolveStoreByCodeOrId(params.codeOrId);
+  const storeId = resolved.storeId;
+
+  try {
+    const memberSnap = await getDoc(doc(db, 'stores', storeId, 'members', user.uid));
+    if (memberSnap.exists()) {
+      const existingMember = memberSnap.data() as StoreMember;
+      if (existingMember.status === 'active') {
+        const storeData = await activateVerifiedMemberSession(storeId, existingMember.role);
+        return {
+          outcome: 'joined',
+          storeId,
+          storeCode: storeData.storeCode || resolved.storeCode,
+          storeName: storeData.name,
+        };
+      }
+      throw new Error('Your access to this store is currently revoked. Ask the Store Admin to restore it.');
+    }
+
+    const claimed = await tryClaimEmailApproval(storeId);
+    if (claimed) {
+      const storeData = await activateVerifiedMemberSession(storeId, claimed.role);
+      return {
+        outcome: 'joined',
+        storeId,
+        storeCode: storeData.storeCode || resolved.storeCode,
+        storeName: storeData.name,
+      };
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.includes('currently revoked')
+    ) {
+      throw err;
+    }
+    // Continue to access request flow if member read returned permission-denied for non-member
+  }
+
+  const reqRef = doc(db, 'stores', storeId, 'accessRequests', user.uid);
+  const userReqRef = doc(db, 'users', user.uid, 'joinRequests', storeId);
+  const displayName = clampStr(user.displayName || user.email?.split('@')[0] || 'Team Member', 100);
+  const cleanEmail = clampStr(user.email || '', 160).toLowerCase();
+  const displayStoreName = clampStr(resolved.storeName || storeId, 100);
+  const cleanMsg = clampStr(params.message, 240);
+
+  let existingReq = false;
+  let existingUserReq = false;
+  try {
+    const [rSnap, uSnap] = await Promise.all([getDoc(reqRef), getDoc(userReqRef)]);
+    existingReq = rSnap.exists();
+    existingUserReq = uSnap.exists();
+  } catch {
+    // Treat as new request
+  }
+
+  try {
+    const batch = writeBatch(db);
+    if (existingReq) {
+      batch.update(reqRef, {
+        storeCode: resolved.storeCode,
+        storeName: displayStoreName,
+        requesterEmail: cleanEmail,
+        requesterDisplayName: displayName,
+        requestedRole: params.requestedRole,
+        message: cleanMsg,
+        status: 'pending',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(reqRef, {
+        storeId,
+        storeCode: resolved.storeCode,
+        storeName: displayStoreName,
+        requesterUid: user.uid,
+        requesterEmail: cleanEmail,
+        requesterDisplayName: displayName,
+        requestedRole: params.requestedRole,
+        requestedPermissions: sanitizePermissions(getDefaultPermissions(params.requestedRole)),
+        requestKind: 'join_login',
+        status: 'pending',
+        message: cleanMsg,
+        requestedByUid: user.uid,
+        requestedByName: displayName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (existingUserReq) {
+      batch.update(userReqRef, {
+        storeCode: resolved.storeCode,
+        storeName: displayStoreName,
+        businessType: resolved.businessType || 'medical_shop',
+        requestedRole: params.requestedRole,
+        message: cleanMsg,
+        status: 'pending',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(userReqRef, {
+        storeId,
+        storeCode: resolved.storeCode,
+        storeName: displayStoreName,
+        businessType: resolved.businessType || 'medical_shop',
+        requestedRole: params.requestedRole,
+        status: 'pending',
+        message: cleanMsg,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return {
+      outcome: 'requested',
+      storeId,
+      storeCode: resolved.storeCode,
+      storeName: displayStoreName,
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Missing or insufficient permissions')) {
+      throw new Error('Store Code or Store ID was not found. Double-check the Easy Store Code with your store Admin.');
+    }
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/accessRequests/${user.uid}`);
+  }
+}
+
+export async function requestAddNewPerson(
+  store: StoreProfile,
+  person: {
+    uid?: string;
+    displayName: string;
+    email: string;
+    role: AssignableRole;
+    permissions: MemberPermissions;
+    message?: string;
+  },
+  actorRole: UserRole
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const cleanUid = clampStr(person.uid, 128);
+  if (cleanUid && !/^[a-zA-Z0-9_-]+$/.test(cleanUid)) {
+    throw new Error('Optional UID may only contain letters, numbers, underscores, or hyphens.');
+  }
+  const cleanEmail = clampStr(person.email, 160).toLowerCase();
+  const cleanName = clampStr(person.displayName, 100);
+  if (!cleanName) throw new Error('Staff Display Name is required.');
+  if (!cleanEmail && !cleanUid) throw new Error('Please provide Staff Email or User UID.');
+
+  const requestId = makeSafeId('req');
+  const sanitizedPerms = sanitizePermissions(person.permissions);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'stores', store.storeId, 'accessRequests', requestId), {
+      storeId: store.storeId,
+      storeCode: store.storeCode || '',
+      storeName: clampStr(store.name, 100),
+      requesterUid: cleanUid,
+      requesterEmail: cleanEmail,
+      requesterDisplayName: cleanName,
+      requestedRole: person.role,
+      requestedPermissions: sanitizedPerms,
+      requestKind: 'member_add',
+      status: 'pending',
+      message: clampStr(person.message || `Request to add ${cleanName} as ${person.role}`, 240),
+      requestedByUid: user.uid,
+      requestedByName: clampStr(user.displayName || user.email || 'Team Manager', 100),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'stores', store.storeId, 'auditLogs', makeSafeId('log')), {
+      storeId: store.storeId,
+      actorUid: user.uid,
+      actorName: clampStr(user.displayName || user.email || 'Team Manager', 100),
+      actorRole,
+      action: 'ACCESS_REQUEST_CREATED',
+      entityType: 'accessRequest',
+      entityId: requestId,
+      summary: clampStr(
+        `Submitted Admin approval request to add ${cleanName} (${cleanEmail || cleanUid}) as ${person.role}`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return requestId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `stores/${store.storeId}/accessRequests/${requestId}`);
+  }
+}
+
+export async function reviewStoreAccessRequest(
+  store: StoreProfile,
+  req: StoreAccessRequest,
+  decision: 'approved' | 'rejected',
+  actorRole: UserRole,
+  approvedRole?: AssignableRole,
+  approvedPermissions?: MemberPermissions
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Authentication required');
+
+  const finalRole: AssignableRole = approvedRole ?? req.requestedRole;
+  const finalPerms = sanitizePermissions(
+    approvedPermissions ?? req.requestedPermissions ?? getDefaultPermissions(finalRole)
+  );
+  const reviewerName = clampStr(user.displayName || user.email || 'Admin', 100);
+
+  let memberExists = false;
+  let userJoinReqExists = false;
+
+  if (req.requesterUid) {
+    try {
+      const mSnap = await getDoc(doc(db, 'stores', store.storeId, 'members', req.requesterUid));
+      memberExists = mSnap.exists();
+    } catch {
+      memberExists = false;
+    }
+    if (req.requestKind === 'join_login') {
+      try {
+        const jSnap = await getDoc(doc(db, 'users', req.requesterUid, 'joinRequests', store.storeId));
+        userJoinReqExists = jSnap.exists();
+      } catch {
+        userJoinReqExists = false;
+      }
+    }
+  }
+
+  try {
+    const batch = writeBatch(db);
+
+    batch.update(doc(db, 'stores', store.storeId, 'accessRequests', req.id), {
+      status: decision,
+      ...(decision === 'approved'
+        ? { approvedRole: finalRole, approvedPermissions: finalPerms }
+        : {}),
+      reviewedByUid: user.uid,
+      reviewedByName: reviewerName,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (decision === 'approved') {
+      if (req.requesterUid) {
+        const memberRef = doc(db, 'stores', store.storeId, 'members', req.requesterUid);
+        if (memberExists) {
+          batch.update(memberRef, {
+            displayName: clampStr(req.requesterDisplayName, 100),
+            role: finalRole,
+            status: 'active',
+            permissions: finalPerms,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(memberRef, {
+            uid: req.requesterUid,
+            email: clampStr(req.requesterEmail, 160).toLowerCase(),
+            displayName: clampStr(req.requesterDisplayName, 100),
+            role: finalRole,
+            status: 'active',
+            addedBy: user.uid,
+            permissions: finalPerms,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else if (req.requesterEmail) {
+        const cleanEmail = req.requesterEmail.trim().toLowerCase();
+        batch.set(doc(db, 'stores', store.storeId, 'emailApprovals', cleanEmail), {
+          storeId: store.storeId,
+          email: cleanEmail,
+          displayName: clampStr(req.requesterDisplayName, 100),
+          role: finalRole,
+          permissions: finalPerms,
+          approvedBy: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (userJoinReqExists && req.requesterUid) {
+        batch.update(doc(db, 'users', req.requesterUid, 'joinRequests', store.storeId), {
+          status: 'approved',
+          approvedRole: finalRole,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else if (userJoinReqExists && req.requesterUid) {
+      batch.update(doc(db, 'users', req.requesterUid, 'joinRequests', store.storeId), {
+        status: 'rejected',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.set(doc(db, 'stores', store.storeId, 'auditLogs', makeSafeId('log')), {
+      storeId: store.storeId,
+      actorUid: user.uid,
+      actorName: reviewerName,
+      actorRole,
+      action: decision === 'approved' ? 'ACCESS_REQUEST_APPROVED' : 'ACCESS_REQUEST_REJECTED',
+      entityType: 'accessRequest',
+      entityId: req.id,
+      summary: clampStr(
+        `${decision === 'approved' ? 'Approved' : 'Rejected'} ${req.requestKind === 'join_login' ? 'login' : 'add-person'} request for ${req.requesterDisplayName} (${req.requesterEmail || req.requesterUid}) as ${finalRole}`,
+        300
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `stores/${store.storeId}/accessRequests/${req.id}`);
+  }
+}
+
+export async function dismissUserJoinRequest(storeId: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    await deleteDoc(doc(db, 'users', user.uid, 'joinRequests', storeId));
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -229,17 +863,24 @@ export async function syncOwnedStoreMembership(store: StoreProfile): Promise<voi
     if (!membershipSnap.exists()) {
       batch.set(membershipRef, {
         storeId: store.storeId,
+        ...(store.storeCode ? { storeCode: store.storeCode } : {}),
         storeName: clampStr(store.name, 100) || 'My Retail Store',
         businessType: store.businessType,
         role: 'owner',
         createdAt: serverTimestamp(),
       });
       hasWrites = true;
-    } else if (membershipSnap.data()?.storeName !== store.name) {
-      batch.update(membershipRef, {
-        storeName: clampStr(store.name, 100) || 'My Retail Store',
-      });
-      hasWrites = true;
+    } else {
+      const mData = membershipSnap.data();
+      const nameChanged = mData?.storeName !== store.name;
+      const codeChanged = Boolean(store.storeCode && mData?.storeCode !== store.storeCode);
+      if (nameChanged || codeChanged) {
+        batch.update(membershipRef, {
+          storeName: clampStr(store.name, 100) || 'My Retail Store',
+          ...(store.storeCode ? { storeCode: store.storeCode } : {}),
+        });
+        hasWrites = true;
+      }
     }
 
     if (hasWrites) {
@@ -253,7 +894,8 @@ export async function syncOwnedStoreMembership(store: StoreProfile): Promise<voi
 export async function updateStoreSettings(
   storeId: string,
   updates: Partial<Pick<StoreProfile, 'name' | 'gstin' | 'stateCode' | 'currency' | 'address' | 'phone' | 'defaultTaxInclusive' | 'widgetConfig'>>,
-  actorRole: UserRole
+  actorRole: UserRole,
+  currentStoreCode?: string
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
@@ -270,6 +912,13 @@ export async function updateStoreSettings(
     if (updates.widgetConfig !== undefined) payload.widgetConfig = updates.widgetConfig.slice(0, 12);
 
     batch.update(doc(db, 'stores', storeId), payload);
+
+    if (updates.name !== undefined && currentStoreCode) {
+      batch.update(doc(db, 'storeCodes', currentStoreCode), {
+        storeName: clampStr(updates.name, 100) || 'My Retail Store',
+      });
+    }
+
     batch.set(doc(db, 'stores', storeId, 'auditLogs', makeSafeId('log')), {
       storeId,
       actorUid: user.uid,

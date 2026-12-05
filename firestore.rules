@@ -90,8 +90,9 @@ service cloud.firestore {
 
     function isValidUserMembership(data) {
       return data.keys().hasAll(['storeId', 'storeName', 'businessType', 'role', 'createdAt'])
-        && data.keys().hasOnly(['storeId', 'storeName', 'businessType', 'role', 'createdAt'])
+        && data.keys().hasOnly(['storeId', 'storeCode', 'storeName', 'businessType', 'role', 'createdAt'])
         && isValidId(data.storeId)
+        && (!('storeCode' in data) || (data.storeCode is string && data.storeCode.size() <= 24))
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100
         && data.businessType in ['vegetable_market', 'medical_shop', 'hardware_store', 'clothing_boutique']
         && data.role in ['owner', 'manager', 'cashier', 'accountant']
@@ -100,8 +101,9 @@ service cloud.firestore {
 
     function isValidStoreProfile(data) {
       return data.keys().hasAll(['storeId', 'ownerId', 'name', 'businessType', 'gstin', 'stateCode', 'currency', 'address', 'phone', 'defaultTaxInclusive', 'widgetConfig', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['storeId', 'ownerId', 'name', 'businessType', 'gstin', 'stateCode', 'currency', 'address', 'phone', 'defaultTaxInclusive', 'widgetConfig', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'storeCode', 'ownerId', 'name', 'businessType', 'gstin', 'stateCode', 'currency', 'address', 'phone', 'defaultTaxInclusive', 'widgetConfig', 'createdAt', 'updatedAt'])
         && isValidId(data.storeId)
+        && (!('storeCode' in data) || (isValidId(data.storeCode) && data.storeCode.size() >= 4 && data.storeCode.size() <= 24))
         && isValidId(data.ownerId)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
         && data.businessType in ['vegetable_market', 'medical_shop', 'hardware_store', 'clothing_boutique']
@@ -115,6 +117,18 @@ service cloud.firestore {
         && (data.widgetConfig.size() == 0 || data.widgetConfig[0] is string)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidStoreCodeLookup(data, storeCode) {
+      return data.keys().hasAll(['storeCode', 'storeId', 'storeName', 'businessType', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['storeCode', 'storeId', 'storeName', 'businessType', 'ownerId', 'createdAt'])
+        && isValidId(data.storeCode) && data.storeCode == storeCode
+        && data.storeCode.size() >= 4 && data.storeCode.size() <= 24
+        && isValidId(data.storeId)
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100
+        && data.businessType in ['vegetable_market', 'medical_shop', 'hardware_store', 'clothing_boutique']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
     }
 
     function isValidMemberPermissions(p) {
@@ -144,6 +158,57 @@ service cloud.firestore {
         && (!('permissions' in data) || isValidMemberPermissions(data.permissions))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidUserJoinRequest(data) {
+      return data.keys().hasAll(['storeId', 'storeCode', 'storeName', 'businessType', 'requestedRole', 'status', 'message', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'storeCode', 'storeName', 'businessType', 'requestedRole', 'approvedRole', 'status', 'message', 'createdAt', 'updatedAt'])
+        && isValidId(data.storeId)
+        && data.storeCode is string && data.storeCode.size() <= 24
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100
+        && data.businessType in ['vegetable_market', 'medical_shop', 'hardware_store', 'clothing_boutique']
+        && data.requestedRole in ['manager', 'cashier', 'accountant']
+        && (!('approvedRole' in data) || data.approvedRole in ['manager', 'cashier', 'accountant'])
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.message is string && data.message.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessRequest(data, storeId) {
+      return data.keys().hasAll(['storeId', 'storeName', 'requesterUid', 'requesterEmail', 'requesterDisplayName', 'requestedRole', 'requestKind', 'status', 'message', 'requestedByUid', 'requestedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['storeId', 'storeCode', 'storeName', 'requesterUid', 'requesterEmail', 'requesterDisplayName', 'requestedRole', 'requestedPermissions', 'approvedRole', 'approvedPermissions', 'requestKind', 'status', 'message', 'requestedByUid', 'requestedByName', 'reviewedByUid', 'reviewedByName', 'createdAt', 'updatedAt'])
+        && isValidId(data.storeId) && data.storeId == storeId
+        && (!('storeCode' in data) || (data.storeCode is string && data.storeCode.size() <= 24))
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100
+        && data.requesterUid is string && data.requesterUid.size() <= 128 && (data.requesterUid == '' || isValidId(data.requesterUid))
+        && data.requesterEmail is string && data.requesterEmail.size() <= 160
+        && data.requesterDisplayName is string && data.requesterDisplayName.size() >= 1 && data.requesterDisplayName.size() <= 100
+        && data.requestedRole in ['manager', 'cashier', 'accountant']
+        && (!('requestedPermissions' in data) || isValidMemberPermissions(data.requestedPermissions))
+        && (!('approvedRole' in data) || data.approvedRole in ['manager', 'cashier', 'accountant'])
+        && (!('approvedPermissions' in data) || isValidMemberPermissions(data.approvedPermissions))
+        && data.requestKind in ['join_login', 'member_add']
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.message is string && data.message.size() <= 240
+        && isValidId(data.requestedByUid)
+        && data.requestedByName is string && data.requestedByName.size() >= 1 && data.requestedByName.size() <= 100
+        && (!('reviewedByUid' in data) || isValidId(data.reviewedByUid))
+        && (!('reviewedByName' in data) || (data.reviewedByName is string && data.reviewedByName.size() <= 100))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmailApproval(data, storeId) {
+      return data.keys().hasAll(['storeId', 'email', 'displayName', 'role', 'permissions', 'approvedBy', 'createdAt'])
+        && data.keys().hasOnly(['storeId', 'email', 'displayName', 'role', 'permissions', 'approvedBy', 'createdAt'])
+        && isValidId(data.storeId) && data.storeId == storeId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.role in ['manager', 'cashier', 'accountant']
+        && isValidMemberPermissions(data.permissions)
+        && isValidId(data.approvedBy)
+        && data.createdAt is timestamp;
     }
 
     function isValidProduct(data, storeId) {
@@ -294,9 +359,54 @@ service cloud.firestore {
           && isValidUserMembership(incoming())
           && incoming().storeId == existing().storeId
           && incoming().createdAt == existing().createdAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'businessType', 'role']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['storeCode', 'storeName', 'businessType', 'role']);
         allow delete: if isValidId(userId) && isValidId(storeId) && (isOwner(userId) || isAdmin());
       }
+
+      match /joinRequests/{storeId} {
+        allow get: if isValidId(userId) && isValidId(storeId) && (isOwner(userId) || isStoreOwner(storeId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isVerified() && isValidId(userId) && isValidId(storeId) && isOwner(userId)
+          && isValidUserJoinRequest(incoming())
+          && incoming().storeId == storeId
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(userId) && isValidId(storeId)
+          && isValidUserJoinRequest(incoming())
+          && incoming().storeId == existing().storeId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isOwner(userId) && incoming().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['storeCode', 'storeName', 'businessType', 'requestedRole', 'message', 'status', 'updatedAt']))
+            || ((isStoreOwner(storeId) || isAdmin()) && incoming().status in ['approved', 'rejected'] && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedRole', 'updatedAt']))
+          );
+        allow delete: if isValidId(userId) && isValidId(storeId) && (isOwner(userId) || isStoreOwner(storeId) || isAdmin());
+      }
+    }
+
+    // 1b. Non-PII Short Store Code Lookup Index
+    match /storeCodes/{storeCode} {
+      allow get: if isVerified() && isValidId(storeCode);
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(storeCode)
+        && isValidStoreCodeLookup(incoming(), storeCode)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          isStoreOwner(incoming().storeId)
+          || isAdmin()
+          || getAfter(/databases/$(database)/documents/stores/$(incoming().storeId)).data.ownerId == request.auth.uid
+        );
+      allow update: if isVerified() && isValidId(storeCode)
+        && isValidStoreCodeLookup(incoming(), storeCode)
+        && incoming().storeCode == existing().storeCode
+        && incoming().storeId == existing().storeId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && (isStoreOwner(existing().storeId) || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'businessType']);
+      allow delete: if isValidId(storeCode) && (isStoreOwner(existing().storeId) || isAdmin());
     }
 
     // 2. Stores
@@ -318,7 +428,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin()
-          || (isStoreManager(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'gstin', 'stateCode', 'currency', 'address', 'phone', 'defaultTaxInclusive', 'widgetConfig', 'updatedAt']))
+          || (isStoreManager(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['storeCode', 'name', 'gstin', 'stateCode', 'currency', 'address', 'phone', 'defaultTaxInclusive', 'widgetConfig', 'updatedAt']))
         );
       allow delete: if isValidId(storeId) && (isStoreOwner(storeId) || isAdmin());
 
@@ -329,13 +439,21 @@ service cloud.firestore {
         allow create: if isVerified() && isValidId(storeId) && isValidId(memberUid)
           && isValidStoreMember(incoming())
           && incoming().uid == memberUid
-          && incoming().addedBy == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            (memberUid == request.auth.uid && incoming().role == 'owner' && getAfter(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid)
-            || isStoreOwner(storeId)
-            || isAdmin()
+            (memberUid == request.auth.uid && incoming().addedBy == request.auth.uid && incoming().role == 'owner' && getAfter(/databases/$(database)/documents/stores/$(storeId)).data.ownerId == request.auth.uid)
+            || ((isStoreOwner(storeId) || isAdmin()) && incoming().addedBy == request.auth.uid)
+            || (
+              memberUid == request.auth.uid
+              && incoming().status == 'active'
+              && incoming().role in ['manager', 'cashier', 'accountant']
+              && request.auth.token.email is string
+              && exists(/databases/$(database)/documents/stores/$(storeId)/emailApprovals/$(request.auth.token.email.lower()))
+              && get(/databases/$(database)/documents/stores/$(storeId)/emailApprovals/$(request.auth.token.email.lower())).data.role == incoming().role
+              && get(/databases/$(database)/documents/stores/$(storeId)/emailApprovals/$(request.auth.token.email.lower())).data.permissions == incoming().permissions
+              && incoming().addedBy == get(/databases/$(database)/documents/stores/$(storeId)/emailApprovals/$(request.auth.token.email.lower())).data.approvedBy
+            )
           );
         allow update: if isVerified() && isValidId(storeId) && isValidId(memberUid)
           && isValidStoreMember(incoming())
@@ -346,6 +464,57 @@ service cloud.firestore {
           && (isStoreOwner(storeId) || isAdmin())
           && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'permissions', 'updatedAt']);
         allow delete: if isValidId(storeId) && isValidId(memberUid) && (isStoreOwner(storeId) || isAdmin());
+      }
+
+      // 2a-ii. Store Access Requests (Admin Approval Queue)
+      match /accessRequests/{requestId} {
+        allow get: if isValidId(storeId) && isValidId(requestId) && (isStoreOwner(storeId) || isStoreManager(storeId) || isOwner(requestId) || isAdmin());
+        allow list: if isValidId(storeId) && (isStoreOwner(storeId) || isStoreManager(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId) && isValidId(requestId)
+          && isValidAccessRequest(incoming(), storeId)
+          && incoming().status == 'pending'
+          && incoming().requestedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/stores/$(storeId))
+          && (
+            (incoming().requestKind == 'join_login' && requestId == request.auth.uid && incoming().requesterUid == request.auth.uid)
+            || (incoming().requestKind == 'member_add' && (isStoreManager(storeId) || isAdmin()))
+          );
+        allow update: if isVerified() && isValidId(storeId) && isValidId(requestId)
+          && isValidAccessRequest(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().requestKind == existing().requestKind
+          && incoming().requestedByUid == existing().requestedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            ((isStoreOwner(storeId) || isAdmin()) && incoming().status in ['approved', 'rejected'] && incoming().reviewedByUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'approvedRole', 'approvedPermissions', 'reviewedByUid', 'reviewedByName', 'updatedAt']))
+            || (isOwner(requestId) && existing().requestKind == 'join_login' && incoming().status == 'pending' && incoming().requesterUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['storeCode', 'storeName', 'requesterEmail', 'requesterDisplayName', 'requestedRole', 'message', 'status', 'updatedAt']))
+          );
+        allow delete: if isValidId(storeId) && isValidId(requestId) && (isStoreOwner(storeId) || isAdmin() || (isOwner(requestId) && existing().requestKind == 'join_login'));
+      }
+
+      // 2a-iii. Admin-Approved Email Invitations (for new staff added before first login)
+      match /emailApprovals/{emailId} {
+        allow get: if isVerified() && isValidId(storeId) && (isStoreOwner(storeId) || isAdmin() || (request.auth.token.email is string && emailId == request.auth.token.email.lower()));
+        allow list: if isValidId(storeId) && (isStoreOwner(storeId) || isAdmin());
+        allow create: if isVerified() && isValidId(storeId)
+          && emailId is string && emailId.size() >= 3 && emailId.size() <= 160
+          && isValidEmailApproval(incoming(), storeId)
+          && incoming().email == emailId
+          && incoming().approvedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isStoreOwner(storeId) || isAdmin());
+        allow update: if isVerified() && isValidId(storeId)
+          && emailId is string && emailId.size() >= 3 && emailId.size() <= 160
+          && isValidEmailApproval(incoming(), storeId)
+          && incoming().storeId == existing().storeId
+          && incoming().email == existing().email
+          && incoming().approvedBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && (isStoreOwner(storeId) || isAdmin());
+        allow delete: if isValidId(storeId) && (isStoreOwner(storeId) || isAdmin() || (isVerified() && request.auth.token.email is string && emailId == request.auth.token.email.lower()));
       }
 
       // 2b. Store Inventory Products

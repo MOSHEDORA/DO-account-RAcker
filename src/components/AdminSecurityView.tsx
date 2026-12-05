@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  CheckCircle2,
+  Clock,
   CloudDownload,
+  Copy,
   History,
   KeyRound,
+  Link2,
   Lock,
   Plus,
   RefreshCw,
@@ -13,8 +18,10 @@ import {
   Sliders,
   Trash2,
   Upload,
+  UserPlus,
   Webhook,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   getDefaultPermissions,
@@ -24,14 +31,19 @@ import {
 import { VERTICAL_THEMES, pickAvatarTile } from '../config/verticalThemes';
 import { useTranslations } from '../i18n/translations';
 import {
+  ensureStoreCode,
+  regenerateStoreCode,
   removeStoreMember,
+  requestAddNewPerson,
   restoreFromBackupJson,
+  reviewStoreAccessRequest,
   saveIntegration,
   saveStoreMember,
   testDispatchIntegration,
   updateStoreSettings,
 } from '../services/firestoreService';
 import type {
+  AssignableRole,
   AuditLog,
   Customer,
   IntegrationConfig,
@@ -40,6 +52,7 @@ import type {
   LedgerEntry,
   MemberPermissions,
   Product,
+  StoreAccessRequest,
   StoreMember,
   StoreProfile,
   UserRole,
@@ -59,7 +72,9 @@ interface AdminSecurityViewProps {
   permissions: MemberPermissions;
   lang: LanguageCode;
   currentUserUid?: string;
+  currentUserEmail?: string;
   members: StoreMember[];
+  accessRequests: StoreAccessRequest[];
   auditLogs: AuditLog[];
   integrations: IntegrationConfig[];
   products: Product[];
@@ -78,7 +93,9 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
   permissions,
   lang,
   currentUserUid,
+  currentUserEmail,
   members,
+  accessRequests,
   auditLogs,
   integrations,
   products,
@@ -92,20 +109,31 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
 }) => {
   const t = useTranslations(lang);
   const theme = VERTICAL_THEMES[store.businessType];
-  const isOwner = role === 'owner';
-  const isManager = role === 'owner' || role === 'manager';
+  const isAppAdmin = (currentUserEmail || '').trim().toLowerCase() === 'pauljoshidoddi0@gmail.com';
+  const isOwner = role === 'owner' || isAppAdmin;
+  const isManager = role === 'owner' || role === 'manager' || isAppAdmin;
 
   const [section, setSection] = useState<'rbac' | 'integrations' | 'backup' | 'audit' | 'settings'>('rbac');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Member form + granular permissions
+  // Easy Store Code copy feedback
+  const [copiedType, setCopiedType] = useState<'code' | 'link' | 'id' | null>(null);
+
+  // Request to Add New Person form + granular permissions
   const [memberUid, setMemberUid] = useState('');
   const [memberName, setMemberName] = useState('');
   const [memberEmail, setMemberEmail] = useState('');
-  const [memberRole, setMemberRole] = useState<UserRole>('cashier');
+  const [memberRole, setMemberRole] = useState<AssignableRole>('cashier');
   const [memberPerms, setMemberPerms] = useState<MemberPermissions>(getDefaultPermissions('cashier'));
+  const [memberNote, setMemberNote] = useState('');
+
+  // Pending request approval overrides
+  const [reqRoleOverrides, setReqRoleOverrides] = useState<Record<string, AssignableRole>>({});
+  const [reqPermOverrides, setReqPermOverrides] = useState<Record<string, MemberPermissions>>({});
+  const [expandedReqId, setExpandedReqId] = useState<string | null>(null);
+  const [showReviewedRequests, setShowReviewedRequests] = useState(false);
 
   // Edit existing member permissions modal
   const [editingPermsMember, setEditingPermsMember] = useState<StoreMember | null>(null);
@@ -219,35 +247,111 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
     });
   }, [auditLogs, auditQuery, auditRoleFilter, auditDateFrom, auditDateTo, auditSort]);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingRequests = useMemo(
+    () => accessRequests.filter((r) => r.status === 'pending'),
+    [accessRequests]
+  );
+  const reviewedRequests = useMemo(
+    () => accessRequests.filter((r) => r.status !== 'pending'),
+    [accessRequests]
+  );
 
-  const handleAddMember = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const copyValue = async (text: string, type: 'code' | 'link' | 'id') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedType(type);
+      window.setTimeout(() => setCopiedType((prev) => (prev === type ? null : prev)), 2000);
+    } catch {
+      setErrorMsg('Clipboard access unavailable — please copy manually.');
+    }
+  };
+
+  const handleGenerateOrRotateCode = async () => {
     if (!isOwner) return;
     setBusy(true);
     setErrorMsg(null);
     setFeedback(null);
     try {
-      await saveStoreMember(
-        store.storeId,
+      const code = store.storeCode
+        ? await regenerateStoreCode(store, role)
+        : await ensureStoreCode(store);
+      if (code) {
+        setFeedback(`Easy Store Code ready: ${code}`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate Easy Store Code');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRequestAddPerson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isManager) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      await requestAddNewPerson(
+        store,
         {
           uid: memberUid.trim(),
           displayName: memberName.trim(),
           email: memberEmail.trim(),
           role: memberRole,
-          status: 'active',
           permissions: memberPerms,
+          message: memberNote.trim(),
         },
-        role,
-        false
+        role
       );
       setMemberUid('');
       setMemberName('');
       setMemberEmail('');
+      setMemberNote('');
       setMemberPerms(getDefaultPermissions(memberRole));
-      setFeedback('Staff member granted custom role & access permissions.');
+      setFeedback(
+        'New person request sent to Admin. Once Admin approves in Pending Access Requests, access will be granted.'
+      );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to add team member');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to submit staff approval request');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReviewAccessRequest = async (
+    req: StoreAccessRequest,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!isOwner) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    const chosenRole = reqRoleOverrides[req.id] ?? req.requestedRole;
+    const chosenPerms =
+      reqPermOverrides[req.id] ??
+      req.requestedPermissions ??
+      getDefaultPermissions(chosenRole);
+    try {
+      await reviewStoreAccessRequest(
+        store,
+        req,
+        decision,
+        role,
+        chosenRole,
+        chosenPerms
+      );
+      if (decision === 'approved') {
+        setFeedback(
+          req.requesterUid
+            ? `Approved ${req.requesterDisplayName} as ${chosenRole}. Access is now active.`
+            : `Approved ${req.requesterDisplayName} (${req.requesterEmail}) as ${chosenRole}. Access activates automatically as soon as they sign in with Easy Store Code ${store.storeCode || store.storeId}.`
+        );
+      } else {
+        setFeedback(`Declined access request for ${req.requesterDisplayName}.`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to process access request');
     } finally {
       setBusy(false);
     }
@@ -429,6 +533,8 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
     }
   };
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isManager) return;
@@ -445,7 +551,8 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
           phone: storePhone,
           defaultTaxInclusive: taxInclusive,
         },
-        role
+        role,
+        store.storeCode
       );
       setFeedback('Store profile settings updated.');
     } catch (err) {
@@ -499,269 +606,538 @@ export const AdminSecurityView: React.FC<AdminSecurityViewProps> = ({
       )}
 
       {section === 'rbac' && (
-        <div className="grid lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-x-auto">
-            <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-6">
+          {/* Easy Store Code & Quick Invite Card */}
+          <div className="bg-white border border-slate-200 border-t-2 border-t-teal-600 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4 shadow-2xs">
+            <div className="space-y-1 min-w-0">
+              <div className="text-xs font-semibold text-slate-600">
+                Easy Store Code for Team Login
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-2xl font-bold font-mono tracking-wider text-teal-800 select-all">
+                  {store.storeCode || 'Not Generated'}
+                </span>
+                <span className="text-[11px] text-slate-400 font-mono">
+                  System ID: {store.storeId}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                Share this short code or invite link with staff. Any login or new-person addition creates an approval request for Admin below.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {store.storeCode && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void copyValue(store.storeCode || '', 'code')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    {copiedType === 'code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedType === 'code' ? 'Copied Code' : 'Copy Code'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyValue(
+                        `${window.location.origin}/?join=${encodeURIComponent(store.storeCode || '')}`,
+                        'link'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    {copiedType === 'link' ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                    {copiedType === 'link' ? 'Copied Join Link' : 'Copy Join Link'}
+                  </button>
+                </>
+              )}
+              {isOwner && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleGenerateOrRotateCode()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {store.storeCode ? 'New Code' : 'Generate Easy Code'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Pending Admin Approval Requests Queue */}
+          <div className="bg-white border border-slate-200 border-t-2 border-t-amber-500 rounded-xl p-5 space-y-4 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">
-                  Store Access Control &amp; User Permissions
+                <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Admin Access Approval Queue ({pendingRequests.length} pending)
+                  </span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Share Store ID{' '}
-                  <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-800">
-                    {store.storeId}
-                  </span>{' '}
-                  with staff, then grant exact module &amp; bill/stock access below.
+                  Both staff login attempts and newly added team members wait here until Admin approves access.
                 </p>
               </div>
+              {reviewedRequests.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowReviewedRequests((prev) => !prev)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+                >
+                  {showReviewedRequests
+                    ? 'Hide Past Decisions'
+                    : `Show Past Decisions (${reviewedRequests.length})`}
+                </button>
+              )}
             </div>
-            <table className="w-full text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="text-left font-semibold px-4 py-3">Team Member</th>
-                  <th className="text-left font-semibold px-3 py-3">Role</th>
-                  <th className="text-left font-semibold px-3 py-3">Granted Access</th>
-                  <th className="text-left font-semibold px-3 py-3">Status</th>
-                  <th className="text-right font-semibold px-4 py-3">Controls</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {members.map((m) => {
-                  const mPerms = resolveMemberPermissions(m, m.role);
-                  const activeLabels = PERMISSION_DEFINITIONS.filter((d) => mPerms[d.key]).map(
-                    (d) => d.label
-                  );
+
+            {pendingRequests.length === 0 ? (
+              <div className="py-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg">
+                No pending access requests right now.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {pendingRequests.map((req) => {
+                  const chosenRole = reqRoleOverrides[req.id] ?? req.requestedRole;
+                  const chosenPerms =
+                    reqPermOverrides[req.id] ??
+                    req.requestedPermissions ??
+                    getDefaultPermissions(chosenRole);
+                  const enabledCount = PERMISSION_DEFINITIONS.filter((d) => chosenPerms[d.key]).length;
+                  const expanded = expandedReqId === req.id;
                   return (
-                    <tr key={m.uid} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-2.5">
-                          <span className={`w-8 h-8 rounded-lg border flex items-center justify-center text-[11px] font-bold shrink-0 ${pickAvatarTile(m.displayName || m.email || m.uid)}`}>
-                            {(m.displayName || 'U').slice(0, 2).toUpperCase()}
-                          </span>
-                          <div>
-                            <div className="font-semibold text-slate-900">{m.displayName}</div>
-                            <div className="text-[11px] text-slate-500 font-mono">
-                              {m.email || m.uid}
-                            </div>
+                    <div key={req.id} className="py-4 space-y-3 text-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-slate-900 text-sm">
+                              {req.requesterDisplayName}
+                            </span>
+                            <span className="text-slate-400">·</span>
+                            <span className="font-semibold text-indigo-700">
+                              {req.requestKind === 'join_login'
+                                ? 'Login / Join Request'
+                                : 'New Person Add Request'}
+                            </span>
+                            <span className="text-slate-400">·</span>
+                            <span className="text-slate-500">
+                              Requested by {req.requestedByName}
+                            </span>
                           </div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {req.requesterEmail || 'No email'}
+                            {req.requesterUid
+                              ? ` · UID: ${req.requesterUid}`
+                              : ' · UID links automatically on first Google sign-in'}
+                          </div>
+                          {req.message && (
+                            <div className="text-slate-700 bg-slate-50 px-2.5 py-1.5 rounded inline-block mt-1">
+                              &ldquo;{req.message}&rdquo;
+                            </div>
+                          )}
                         </div>
-                      </td>
-                      <td className="px-3 py-3">
-                        {isOwner && m.role !== 'owner' ? (
-                          <select
-                            value={m.role}
-                            onChange={(e) =>
-                              void handleToggleMemberStatus(
-                                m,
-                                e.target.value as UserRole,
-                                m.status
-                              )
-                            }
-                            className="px-2 py-1 border border-slate-200 rounded bg-white text-xs capitalize"
-                          >
-                            <option value="manager">Manager</option>
-                            <option value="cashier">Cashier</option>
-                            <option value="accountant">Accountant</option>
-                          </select>
-                        ) : (
-                          <span className="capitalize font-semibold text-indigo-700">{m.role}</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 max-w-[220px]">
-                        {m.role === 'owner' ? (
-                          <span className="text-emerald-700 font-medium">Full Store Owner Access (All 9)</span>
-                        ) : (
-                          <div className="text-[11px] text-slate-600">
-                            <div className="flex items-center justify-between gap-2">
-                              <span>
-                                <span className="font-mono font-semibold text-indigo-700">
-                                  {activeLabels.length}/{PERMISSION_DEFINITIONS.length}
-                                </span>{' '}
-                                enabled
-                              </span>
-                            </div>
-                            <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1">
-                              <div
-                                className="h-full bg-indigo-600 rounded-full"
-                                style={{ width: `${Math.round((activeLabels.length / PERMISSION_DEFINITIONS.length) * 100)}%` }}
-                              />
-                            </div>
-                            <div className="text-slate-400 truncate mt-1">
-                              {[
-                                mPerms.editBills ? 'Edit Bills' : null,
-                                mPerms.deleteBills ? 'Delete Bills' : null,
-                                mPerms.adjustStock ? 'Stock Adjust' : null,
-                              ]
-                                .filter(Boolean)
-                                .join(' · ') || 'View / Standard Only'}
-                            </div>
+
+                        {isOwner ? (
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <select
+                              value={chosenRole}
+                              onChange={(e) => {
+                                const nextRole = e.target.value as AssignableRole;
+                                setReqRoleOverrides((prev) => ({ ...prev, [req.id]: nextRole }));
+                                setReqPermOverrides((prev) => ({
+                                  ...prev,
+                                  [req.id]: getDefaultPermissions(nextRole),
+                                }));
+                              }}
+                              className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-medium"
+                              aria-label="Approved Role"
+                            >
+                              <option value="cashier">Role: Cashier</option>
+                              <option value="manager">Role: Manager</option>
+                              <option value="accountant">Role: Accountant</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedReqId((prev) => (prev === req.id ? null : req.id))
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg whitespace-nowrap shrink-0"
+                            >
+                              <Sliders className="w-3 h-3" />
+                              Permissions ({enabledCount}/9)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleReviewAccessRequest(req, 'approved')}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Approve Access
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleReviewAccessRequest(req, 'rejected')}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              Reject
+                            </button>
                           </div>
+                        ) : (
+                          <span className="text-amber-700 font-semibold whitespace-nowrap shrink-0">
+                            Awaiting Admin Approval
+                          </span>
                         )}
-                      </td>
-                      <td className="px-3 py-3">
+                      </div>
+
+                      {isOwner && expanded && (
+                        <div className="border border-slate-200 rounded-lg p-3 bg-slate-50/70 grid sm:grid-cols-3 gap-2">
+                          {PERMISSION_DEFINITIONS.map((def) => (
+                            <label
+                              key={def.key}
+                              className="flex items-start gap-2 text-[11px] text-slate-700 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={chosenPerms[def.key]}
+                                onChange={(e) =>
+                                  setReqPermOverrides((prev) => ({
+                                    ...prev,
+                                    [req.id]: {
+                                      ...chosenPerms,
+                                      [def.key]: e.target.checked,
+                                    },
+                                  }))
+                                }
+                                className="mt-0.5 rounded border-slate-300 text-teal-700"
+                              />
+                              <span>{def.label}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {showReviewedRequests && reviewedRequests.length > 0 && (
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Recent Approval History
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {reviewedRequests.slice(0, 10).map((req) => (
+                    <div key={req.id} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-semibold text-slate-800">{req.requesterDisplayName}</span>{' '}
+                        <span className="text-slate-500 font-mono">({req.requesterEmail || req.requesterUid})</span>
+                      </div>
+                      <div className="flex items-center gap-3">
                         <span
                           className={
-                            m.status === 'active'
+                            req.status === 'approved'
                               ? 'text-emerald-700 font-semibold'
                               : 'text-rose-700 font-semibold'
                           }
                         >
-                          {m.status === 'active' ? 'Active' : 'Revoked'}
+                          {req.status === 'approved'
+                            ? `Approved (${req.approvedRole || req.requestedRole})`
+                            : 'Rejected'}
                         </span>
-                      </td>
-                      <td className="px-4 py-3 text-right whitespace-nowrap">
-                        {isOwner && m.role !== 'owner' ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openMemberPermissions(m)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded"
+                        {req.reviewedByName && (
+                          <span className="text-[11px] text-slate-400">by {req.reviewedByName}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="grid lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-x-auto">
+              <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Active &amp; Revoked Team Members ({members.length})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Manage approved staff roles, module permissions, and access status.
+                  </p>
+                </div>
+              </div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="text-left font-semibold px-4 py-3">Team Member</th>
+                    <th className="text-left font-semibold px-3 py-3">Role</th>
+                    <th className="text-left font-semibold px-3 py-3">Granted Access</th>
+                    <th className="text-left font-semibold px-3 py-3">Status</th>
+                    <th className="text-right font-semibold px-4 py-3">Controls</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {members.map((m) => {
+                    const mPerms = resolveMemberPermissions(m, m.role);
+                    const activeLabels = PERMISSION_DEFINITIONS.filter((d) => mPerms[d.key]).map(
+                      (d) => d.label
+                    );
+                    return (
+                      <tr key={m.uid} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2.5">
+                            <span className={`w-8 h-8 rounded-lg border flex items-center justify-center text-[11px] font-bold shrink-0 ${pickAvatarTile(m.displayName || m.email || m.uid)}`}>
+                              {(m.displayName || 'U').slice(0, 2).toUpperCase()}
+                            </span>
+                            <div>
+                              <div className="font-semibold text-slate-900">{m.displayName}</div>
+                              <div className="text-[11px] text-slate-500 font-mono">
+                                {m.email || m.uid}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-3 py-3">
+                          {isOwner && m.role !== 'owner' ? (
+                            <select
+                              value={m.role}
+                              onChange={(e) =>
+                                void handleToggleMemberStatus(
+                                  m,
+                                  e.target.value as UserRole,
+                                  m.status
+                                )
+                              }
+                              className="px-2 py-1 border border-slate-200 rounded bg-white text-xs capitalize"
                             >
-                              <Sliders className="w-3 h-3" />
-                              Permissions
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (m.status === 'active') {
-                                  setMemberGuardError(null);
-                                  setMemberGuardTarget({ member: m, intent: 'revoke' });
-                                } else {
-                                  void handleToggleMemberStatus(m, m.role, 'active');
-                                }
-                              }}
-                              className="px-2.5 py-1 text-xs border border-slate-200 rounded hover:bg-slate-50"
-                            >
-                              {m.status === 'active' ? 'Revoke' : 'Restore'}
-                            </button>
-                            {m.uid !== currentUserUid && (
+                              <option value="manager">Manager</option>
+                              <option value="cashier">Cashier</option>
+                              <option value="accountant">Accountant</option>
+                            </select>
+                          ) : (
+                            <span className="capitalize font-semibold text-indigo-700">{m.role}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3 max-w-[220px]">
+                          {m.role === 'owner' ? (
+                            <span className="text-emerald-700 font-medium">Full Store Owner Access (All 9)</span>
+                          ) : (
+                            <div className="text-[11px] text-slate-600">
+                              <div className="flex items-center justify-between gap-2">
+                                <span>
+                                  <span className="font-mono font-semibold text-indigo-700 tabular-nums">
+                                    {activeLabels.length}/{PERMISSION_DEFINITIONS.length}
+                                  </span>{' '}
+                                  enabled
+                                </span>
+                              </div>
+                              <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden mt-1">
+                                <div
+                                  className="h-full bg-indigo-600 rounded-full"
+                                  style={{ width: `${Math.round((activeLabels.length / PERMISSION_DEFINITIONS.length) * 100)}%` }}
+                                />
+                              </div>
+                              <div className="text-slate-400 truncate mt-1">
+                                {[
+                                  mPerms.editBills ? 'Edit Bills' : null,
+                                  mPerms.deleteBills ? 'Delete Bills' : null,
+                                  mPerms.adjustStock ? 'Stock Adjust' : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ') || 'View / Standard Only'}
+                              </div>
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-3">
+                          <span
+                            className={
+                              m.status === 'active'
+                                ? 'text-emerald-700 font-semibold'
+                                : 'text-rose-700 font-semibold'
+                            }
+                          >
+                            {m.status === 'active' ? 'Active' : 'Revoked'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          {isOwner && m.role !== 'owner' ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openMemberPermissions(m)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded"
+                              >
+                                <Sliders className="w-3 h-3" />
+                                Permissions
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setMemberGuardError(null);
-                                  setMemberGuardTarget({ member: m, intent: 'delete' });
+                                  if (m.status === 'active') {
+                                    setMemberGuardError(null);
+                                    setMemberGuardTarget({ member: m, intent: 'revoke' });
+                                  } else {
+                                    void handleToggleMemberStatus(m, m.role, 'active');
+                                  }
                                 }}
-                                className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
-                                title="Inspect Linked Records & Delete Employee"
+                                className="px-2.5 py-1 text-xs border border-slate-200 rounded hover:bg-slate-50"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                {m.status === 'active' ? 'Revoke' : 'Restore'}
                               </button>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-                            <Lock className="w-3 h-3" />
-                            Admin
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="lg:col-span-5 bg-white border border-slate-200 border-t-2 border-t-indigo-500 rounded-xl p-5 space-y-4 shadow-2xs">
-            <div className="flex items-center gap-2.5 text-sm font-semibold text-slate-900">
-              <span className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-                <KeyRound className="w-4 h-4" />
-              </span>
-              <span>Assign Staff &amp; Feature Access</span>
+                              {m.uid !== currentUserUid && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMemberGuardError(null);
+                                    setMemberGuardTarget({ member: m, intent: 'delete' });
+                                  }}
+                                  className="p-1.5 text-rose-500 hover:text-rose-700 rounded hover:bg-rose-50"
+                                  title="Inspect Linked Records & Delete Employee"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                              <Lock className="w-3 h-3" />
+                              Admin
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Choose a base role and toggle exact permissions (Edit Bills, Delete Bills, Stock Adjustment, Accounts, Audit Logs) for each user.
-            </p>
-            {isOwner ? (
-              <form onSubmit={(e) => void handleAddMember(e)} className="space-y-3 text-xs">
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Staff User UID *</label>
-                  <input
-                    type="text"
-                    required
-                    value={memberUid}
-                    onChange={(e) => setMemberUid(e.target.value)}
-                    placeholder="Firebase UID shown on staff onboarding screen"
-                    className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
-                  />
-                </div>
-                <div className="grid sm:grid-cols-2 gap-2.5">
+
+            <div className="lg:col-span-5 bg-white border border-slate-200 border-t-2 border-t-indigo-500 rounded-xl p-5 space-y-4 shadow-2xs">
+              <div className="flex items-center gap-2.5 text-sm font-semibold text-slate-900">
+                <span className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" />
+                </span>
+                <span>Add New Person (Admin Approval Required)</span>
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Submitting a new person sends an approval request to Admin. Once Admin approves, they receive access with the selected role &amp; permissions.
+              </p>
+              {isManager ? (
+                <form onSubmit={(e) => void handleRequestAddPerson(e)} className="space-y-3 text-xs">
+                  <div className="grid sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Full Name *</label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={100}
+                        value={memberName}
+                        onChange={(e) => setMemberName(e.target.value)}
+                        placeholder="e.g. Priya Verma"
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Google Email *</label>
+                      <input
+                        type="email"
+                        required={!memberUid.trim()}
+                        maxLength={160}
+                        value={memberEmail}
+                        onChange={(e) => setMemberEmail(e.target.value)}
+                        placeholder="staff@gmail.com"
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  </div>
                   <div>
-                    <label className="block font-semibold text-slate-700 mb-1">Display Name *</label>
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Firebase UID (Optional)
+                    </label>
                     <input
                       type="text"
-                      required
-                      value={memberName}
-                      onChange={(e) => setMemberName(e.target.value)}
-                      placeholder="e.g. Priya Verma"
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      value={memberUid}
+                      onChange={(e) => setMemberUid(e.target.value)}
+                      placeholder="Leave blank if not signed in yet — auto-links by Google email"
+                      className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg"
                     />
                   </div>
-                  <div>
-                    <label className="block font-semibold text-slate-700 mb-1">Staff Email</label>
-                    <input
-                      type="email"
-                      value={memberEmail}
-                      onChange={(e) => setMemberEmail(e.target.value)}
-                      placeholder="staff@store.in"
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Base Role Preset</label>
-                  <select
-                    value={memberRole}
-                    onChange={(e) => {
-                      const nextR = e.target.value as UserRole;
-                      setMemberRole(nextR);
-                      setMemberPerms(getDefaultPermissions(nextR));
-                    }}
-                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="manager">Manager (Stock, Edit Bills, Reports)</option>
-                    <option value="cashier">Cashier (POS Billing &amp; Parties)</option>
-                    <option value="accountant">Accountant (GST, Daybook &amp; Audit)</option>
-                  </select>
-                </div>
-
-                <div className="border border-slate-200 rounded-lg p-3 space-y-2 bg-slate-50/70">
-                  <div className="text-[11px] font-semibold text-slate-700">
-                    Customize User Permissions
-                  </div>
-                  <div className="grid sm:grid-cols-2 gap-1.5">
-                    {PERMISSION_DEFINITIONS.map((def) => (
-                      <label
-                        key={def.key}
-                        className="flex items-start gap-2 text-[11px] text-slate-700 cursor-pointer py-0.5"
+                  <div className="grid sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Requested Role</label>
+                      <select
+                        value={memberRole}
+                        onChange={(e) => {
+                          const nextR = e.target.value as AssignableRole;
+                          setMemberRole(nextR);
+                          setMemberPerms(getDefaultPermissions(nextR));
+                        }}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                       >
-                        <input
-                          type="checkbox"
-                          checked={memberPerms[def.key]}
-                          onChange={(e) =>
-                            setMemberPerms({ ...memberPerms, [def.key]: e.target.checked })
-                          }
-                          className="mt-0.5 rounded border-slate-300 text-teal-700"
-                        />
-                        <span>{def.label}</span>
-                      </label>
-                    ))}
+                        <option value="cashier">Cashier (POS &amp; Parties)</option>
+                        <option value="manager">Manager (Stock &amp; Bills)</option>
+                        <option value="accountant">Accountant (GST &amp; Audit)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Note for Admin</label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={memberNote}
+                        onChange={(e) => setMemberNote(e.target.value)}
+                        placeholder="e.g. Morning counter"
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      />
+                    </div>
                   </div>
-                </div>
 
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className={`w-full py-2.5 px-4 text-xs font-semibold rounded-lg ${theme.primaryBtn}`}
-                >
-                  Grant Access
-                </button>
-              </form>
-            ) : (
-              <div className="p-3 bg-slate-50 rounded-lg text-xs text-slate-600">
-                Only the store Owner can modify role and permission assignments.
-              </div>
-            )}
+                  <div className="border border-slate-200 rounded-lg p-3 space-y-2 bg-slate-50/70">
+                    <div className="text-[11px] font-semibold text-slate-700">
+                      Requested User Permissions
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-1.5">
+                      {PERMISSION_DEFINITIONS.map((def) => (
+                        <label
+                          key={def.key}
+                          className="flex items-start gap-2 text-[11px] text-slate-700 cursor-pointer py-0.5"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={memberPerms[def.key]}
+                            onChange={(e) =>
+                              setMemberPerms({ ...memberPerms, [def.key]: e.target.checked })
+                            }
+                            className="mt-0.5 rounded border-slate-300 text-teal-700"
+                          />
+                          <span>{def.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className={`w-full py-2.5 px-4 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 ${theme.primaryBtn}`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Send Approval Request to Admin
+                  </button>
+                </form>
+              ) : (
+                <div className="p-3 bg-slate-50 rounded-lg text-xs text-slate-600">
+                  Only Store Owners or Managers can request adding new team members.
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

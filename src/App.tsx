@@ -12,6 +12,8 @@ import {
 import {
   BarChart3,
   BookOpen,
+  Check,
+  Copy,
   FileSpreadsheet,
   LayoutDashboard,
   LogOut,
@@ -34,13 +36,18 @@ import { SUPPORTED_LANGUAGES, useTranslations } from './i18n/translations';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   createStoreProfile,
+  dismissUserJoinRequest,
+  ensureStoreCode,
   ensureUserProfile,
   joinExistingStore,
+  normalizeStoreCode,
+  requestStoreAccess,
   syncOwnedStoreMembership,
   updateStoreSettings,
   updateUserPreferences,
 } from './services/firestoreService';
 import type {
+  AssignableRole,
   AuditLog,
   BusinessType,
   Customer,
@@ -49,8 +56,10 @@ import type {
   LanguageCode,
   LedgerEntry,
   Product,
+  StoreAccessRequest,
   StoreMember,
   StoreProfile,
+  UserJoinRequest,
   UserMembership,
   UserProfile,
   UserRole,
@@ -81,9 +90,16 @@ function MainWorkspace() {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [memberships, setMemberships] = useState<UserMembership[]>([]);
   const [membershipsLoaded, setMembershipsLoaded] = useState(false);
+  const [joinRequests, setJoinRequests] = useState<UserJoinRequest[]>([]);
+  const [initialJoinCode, setInitialJoinCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const param = new URLSearchParams(window.location.search).get('join');
+    return param ? normalizeStoreCode(param) : '';
+  });
 
   const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
-  const [showCreateStore, setShowCreateStore] = useState(false);
+  const [showCreateStore, setShowCreateStore] = useState(() => Boolean(initialJoinCode));
+  const [copiedSidebarCode, setCopiedSidebarCode] = useState(false);
 
   const [storeProfile, setStoreProfile] = useState<StoreProfile | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
@@ -91,6 +107,7 @@ function MainWorkspace() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [ledgerEntries, setLedgerEntries] = useState<LedgerEntry[]>([]);
   const [members, setMembers] = useState<StoreMember[]>([]);
+  const [accessRequests, setAccessRequests] = useState<StoreAccessRequest[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationConfig[]>([]);
   const [pendingByScope, setPendingByScope] = useState<Record<string, boolean>>({});
@@ -109,6 +126,8 @@ function MainWorkspace() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const lastRemoteActiveStoreRef = useRef<string | null>(null);
   const preferredActiveStoreRef = useRef<string | null>(null);
+  const autoJoinedApprovedRef = useRef<Set<string>>(new Set());
+  const backfilledStoreCodeRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
@@ -123,12 +142,16 @@ function MainWorkspace() {
       } else {
         setUserProfile(null);
         setMemberships([]);
+        setJoinRequests([]);
         setMembershipsLoaded(false);
         setActiveStoreId(null);
         setStoreProfile(null);
+        setAccessRequests([]);
         setPendingByScope({});
         lastRemoteActiveStoreRef.current = null;
         preferredActiveStoreRef.current = null;
+        autoJoinedApprovedRef.current.clear();
+        backfilledStoreCodeRef.current.clear();
       }
     });
     return () => unsub();
@@ -211,12 +234,51 @@ function MainWorkspace() {
       }
     );
 
+    const unsubJoinRequests = onSnapshot(
+      collection(db, 'users', user.uid, 'joinRequests'),
+      { includeMetadataChanges: true },
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as UserJoinRequest);
+        setJoinRequests(list);
+      },
+      () => {
+        // Non-fatal if offline before first request
+      }
+    );
+
     return () => {
       unsubProfile();
       unsubMemberships();
       unsubOwnedStores();
+      unsubJoinRequests();
     };
   }, [authReady, user]);
+
+  // Automatically unlock and connect approved join requests across devices
+  useEffect(() => {
+    if (!authReady || !user || !membershipsLoaded || joinRequests.length === 0) return;
+    for (const req of joinRequests) {
+      if (
+        req.status === 'approved' &&
+        !memberships.some((m) => m.storeId === req.storeId) &&
+        !autoJoinedApprovedRef.current.has(req.storeId)
+      ) {
+        autoJoinedApprovedRef.current.add(req.storeId);
+        void joinExistingStore(req.storeId)
+          .then((joinedId) => {
+            preferredActiveStoreRef.current = joinedId;
+            lastRemoteActiveStoreRef.current = joinedId;
+            setActiveStoreId(joinedId);
+            if (memberships.length === 0) {
+              setShowCreateStore(false);
+            }
+          })
+          .catch(() => {
+            autoJoinedApprovedRef.current.delete(req.storeId);
+          });
+      }
+    }
+  }, [authReady, user, membershipsLoaded, joinRequests, memberships]);
 
   // Listen to Active Store Core Collections
   useEffect(() => {
@@ -304,6 +366,8 @@ function MainWorkspace() {
     };
   }, [authReady, user, activeStoreId, setScopePending]);
 
+  const isAppAdmin = (user?.email || '').trim().toLowerCase() === 'pauljoshidoddi0@gmail.com';
+
   const activeMember = useMemo(
     () => members.find((m) => m.uid === user?.uid) ?? null,
     [members, user?.uid]
@@ -319,10 +383,48 @@ function MainWorkspace() {
     [activeMember, activeRole]
   );
 
-  // Listen to Audit Logs & Integrations gated by resolved member permissions
+  const pendingRequestsCount = useMemo(
+    () => accessRequests.filter((r) => r.status === 'pending').length,
+    [accessRequests]
+  );
+
+  // Ensure existing stores automatically receive an Easy Store Code once
+  useEffect(() => {
+    if (!authReady || !user || !storeProfile) return;
+    const canBackfill = storeProfile.ownerId === user.uid || isAppAdmin;
+    if (
+      canBackfill &&
+      !storeProfile.storeCode &&
+      !backfilledStoreCodeRef.current.has(storeProfile.storeId)
+    ) {
+      backfilledStoreCodeRef.current.add(storeProfile.storeId);
+      void ensureStoreCode(storeProfile);
+    }
+  }, [authReady, user, storeProfile, isAppAdmin]);
+
+  // Listen to Audit Logs, Integrations, & Store Access Requests gated by role/permissions
   useEffect(() => {
     if (!authReady || !user || !activeStoreId) return;
     const unsubs: Array<() => void> = [];
+
+    if (activeRole === 'owner' || activeRole === 'manager' || isAppAdmin) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'stores', activeStoreId, 'accessRequests'), orderBy('createdAt', 'desc'), limit(100)),
+          { includeMetadataChanges: true },
+          (snap) => {
+            setScopePending('accessRequests', snap.metadata.hasPendingWrites);
+            setAccessRequests(
+              snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StoreAccessRequest, 'id'>) }))
+            );
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, `stores/${activeStoreId}/accessRequests`)
+        )
+      );
+    } else {
+      setScopePending('accessRequests', false);
+      setAccessRequests([]);
+    }
 
     if (activePermissions.viewAuditLogs) {
       unsubs.push(
@@ -361,7 +463,16 @@ function MainWorkspace() {
     return () => {
       for (const u of unsubs) u();
     };
-  }, [authReady, user, activeStoreId, activePermissions.viewAuditLogs, activePermissions.manageIntegrations, setScopePending]);
+  }, [
+    authReady,
+    user,
+    activeStoreId,
+    activeRole,
+    isAppAdmin,
+    activePermissions.viewAuditLogs,
+    activePermissions.manageIntegrations,
+    setScopePending,
+  ]);
 
   const handleSyncNow = async () => {
     setSyncingNow(true);
@@ -399,6 +510,15 @@ function MainWorkspace() {
     }
   };
 
+  const clearJoinQueryParam = () => {
+    if (typeof window !== 'undefined' && window.location.search.includes('join=')) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('join');
+      window.history.replaceState({}, '', url.toString());
+    }
+    setInitialJoinCode('');
+  };
+
   const handleCreateStore = async (params: {
     name: string;
     businessType: BusinessType;
@@ -414,14 +534,32 @@ function MainWorkspace() {
     lastRemoteActiveStoreRef.current = newId;
     setActiveStoreId(newId);
     setShowCreateStore(false);
+    clearJoinQueryParam();
   };
 
-  const handleJoinStore = async (storeId: string) => {
-    await joinExistingStore(storeId);
-    preferredActiveStoreRef.current = storeId;
-    lastRemoteActiveStoreRef.current = storeId;
-    setActiveStoreId(storeId);
+  const handleRequestOrJoinStore = async (params: {
+    codeOrId: string;
+    requestedRole: AssignableRole;
+    message: string;
+  }) => {
+    const res = await requestStoreAccess(params);
+    if (res.outcome === 'joined') {
+      preferredActiveStoreRef.current = res.storeId;
+      lastRemoteActiveStoreRef.current = res.storeId;
+      setActiveStoreId(res.storeId);
+      setShowCreateStore(false);
+      clearJoinQueryParam();
+    }
+    return res;
+  };
+
+  const handleEnterApprovedStore = async (storeId: string) => {
+    const joinedId = await joinExistingStore(storeId);
+    preferredActiveStoreRef.current = joinedId;
+    lastRemoteActiveStoreRef.current = joinedId;
+    setActiveStoreId(joinedId);
     setShowCreateStore(false);
+    clearJoinQueryParam();
   };
 
   const handleSwitchStore = async (storeId: string) => {
@@ -466,8 +604,17 @@ function MainWorkspace() {
         lang={lang}
         userEmail={user.email || ''}
         userUid={user.uid}
+        joinRequests={joinRequests}
+        initialJoinCode={initialJoinCode}
+        hasExistingMemberships={memberships.length > 0}
+        onBackToWorkspace={() => {
+          setShowCreateStore(false);
+          clearJoinQueryParam();
+        }}
         onCreateStore={handleCreateStore}
-        onJoinStore={handleJoinStore}
+        onRequestOrJoinStore={handleRequestOrJoinStore}
+        onEnterApprovedStore={handleEnterApprovedStore}
+        onDismissJoinRequest={dismissUserJoinRequest}
         onSignOut={() => signOut(auth)}
       />
     );
@@ -559,6 +706,26 @@ function MainWorkspace() {
             ))}
             <option value="__new__">+ Create or Join Store</option>
           </select>
+          {storeProfile.storeCode && (
+            <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-slate-900/80 border border-slate-800 text-[11px]">
+              <span className="text-slate-400 truncate">
+                Code: <strong className="font-mono text-teal-300">{storeProfile.storeCode}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(storeProfile.storeCode || '');
+                  setCopiedSidebarCode(true);
+                  window.setTimeout(() => setCopiedSidebarCode(false), 1800);
+                }}
+                className="inline-flex items-center gap-1 text-slate-300 hover:text-white shrink-0"
+                title="Copy Easy Store Code"
+              >
+                {copiedSidebarCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedSidebarCode ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
@@ -573,14 +740,21 @@ function MainWorkspace() {
                   setActiveTab(item.id);
                   setMobileNavOpen(false);
                 }}
-                className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                   active
                     ? theme.activeNav
                     : 'text-slate-300 hover:bg-white/10 hover:text-white'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : item.iconTint}`} />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : item.iconTint}`} />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.id === 'admin' && pendingRequestsCount > 0 && (
+                  <span className="font-mono text-[11px] font-bold text-amber-300 tabular-nums shrink-0">
+                    {pendingRequestsCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -685,7 +859,7 @@ function MainWorkspace() {
               ledgerEntries={ledgerEntries}
               onNavigate={(tab) => setActiveTab(tab)}
               onSaveWidgets={(widgets: WidgetId[]) =>
-                updateStoreSettings(storeProfile.storeId, { widgetConfig: widgets }, activeRole)
+                updateStoreSettings(storeProfile.storeId, { widgetConfig: widgets }, activeRole, storeProfile.storeCode)
               }
             />
           )}
@@ -755,7 +929,9 @@ function MainWorkspace() {
               permissions={activePermissions}
               lang={lang}
               currentUserUid={user.uid}
+              currentUserEmail={user.email || ''}
               members={members}
+              accessRequests={accessRequests}
               auditLogs={auditLogs}
               integrations={integrations}
               products={products}

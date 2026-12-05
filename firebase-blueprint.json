@@ -21,6 +21,7 @@
       "type": "object",
       "properties": {
         "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeCode": { "type": "string", "maxLength": 24 },
         "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "businessType": { "type": "string", "enum": ["vegetable_market", "medical_shop", "hardware_store", "clothing_boutique"], "maxLength": 32 },
         "role": { "type": "string", "enum": ["owner", "manager", "cashier", "accountant"], "maxLength": 24 },
@@ -34,6 +35,7 @@
       "type": "object",
       "properties": {
         "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeCode": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
         "businessType": { "type": "string", "enum": ["vegetable_market", "medical_shop", "hardware_store", "clothing_boutique"], "maxLength": 32 },
@@ -48,6 +50,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["storeId", "ownerId", "name", "businessType", "gstin", "stateCode", "currency", "address", "phone", "defaultTaxInclusive", "widgetConfig", "createdAt", "updatedAt"]
+    },
+    "StoreCodeLookup": {
+      "title": "StoreCodeLookup",
+      "description": "Non-PII lookup index mapping short easy Store Codes to storeId.",
+      "type": "object",
+      "properties": {
+        "storeCode": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "businessType": { "type": "string", "enum": ["vegetable_market", "medical_shop", "hardware_store", "clothing_boutique"], "maxLength": 32 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeCode", "storeId", "storeName", "businessType", "ownerId", "createdAt"]
     },
     "StoreMember": {
       "title": "StoreMember",
@@ -202,6 +218,66 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["storeId", "name", "provider", "endpointUrl", "eventTrigger", "enabled", "lastTriggeredAt", "lastStatus", "createdBy", "createdAt", "updatedAt"]
+    },
+    "StoreAccessRequest": {
+      "title": "StoreAccessRequest",
+      "description": "Admin approval queue item for joining a store or adding a new team member.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeCode": { "type": "string", "maxLength": 24 },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "requesterUid": { "type": "string", "maxLength": 128 },
+        "requesterEmail": { "type": "string", "maxLength": 160 },
+        "requesterDisplayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "requestedRole": { "type": "string", "enum": ["manager", "cashier", "accountant"], "maxLength": 24 },
+        "requestedPermissions": { "type": "object" },
+        "approvedRole": { "type": "string", "enum": ["manager", "cashier", "accountant"], "maxLength": 24 },
+        "approvedPermissions": { "type": "object" },
+        "requestKind": { "type": "string", "enum": ["join_login", "member_add"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"], "maxLength": 16 },
+        "message": { "type": "string", "maxLength": 240 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "storeName", "requesterUid", "requesterEmail", "requesterDisplayName", "requestedRole", "requestKind", "status", "message", "requestedByUid", "requestedByName", "createdAt", "updatedAt"]
+    },
+    "UserJoinRequest": {
+      "title": "UserJoinRequest",
+      "description": "User-scoped mirror of store access requests for live status tracking.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeCode": { "type": "string", "maxLength": 24 },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "businessType": { "type": "string", "enum": ["vegetable_market", "medical_shop", "hardware_store", "clothing_boutique"], "maxLength": 32 },
+        "requestedRole": { "type": "string", "enum": ["manager", "cashier", "accountant"], "maxLength": 24 },
+        "approvedRole": { "type": "string", "enum": ["manager", "cashier", "accountant"], "maxLength": 24 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"], "maxLength": 16 },
+        "message": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "storeCode", "storeName", "businessType", "requestedRole", "status", "message", "createdAt", "updatedAt"]
+    },
+    "EmailApproval": {
+      "title": "EmailApproval",
+      "description": "Admin-approved store membership claim keyed by verified lowercase email.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["manager", "cashier", "accountant"], "maxLength": 24 },
+        "permissions": { "type": "object" },
+        "approvedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["storeId", "email", "displayName", "role", "permissions", "approvedBy", "createdAt"]
     }
   },
   "firestore": {
@@ -213,6 +289,14 @@
       "schema": { "$ref": "#/entities/UserMembership" },
       "description": "User's store membership index."
     },
+    "/users/{userId}/joinRequests/{storeId}": {
+      "schema": { "$ref": "#/entities/UserJoinRequest" },
+      "description": "User's store join requests and real-time approval status."
+    },
+    "/storeCodes/{storeCode}": {
+      "schema": { "$ref": "#/entities/StoreCodeLookup" },
+      "description": "Short Store Code to storeId lookup document without PII."
+    },
     "/stores/{storeId}": {
       "schema": { "$ref": "#/entities/StoreProfile" },
       "description": "Business store configuration and layout preferences."
@@ -220,6 +304,14 @@
     "/stores/{storeId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/StoreMember" },
       "description": "Store RBAC membership records."
+    },
+    "/stores/{storeId}/accessRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/StoreAccessRequest" },
+      "description": "Store access requests awaiting Admin approval."
+    },
+    "/stores/{storeId}/emailApprovals/{emailId}": {
+      "schema": { "$ref": "#/entities/EmailApproval" },
+      "description": "Admin-approved invitations claimable by verified email."
     },
     "/stores/{storeId}/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
