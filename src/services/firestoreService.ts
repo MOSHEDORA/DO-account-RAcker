@@ -90,7 +90,6 @@ export async function createStoreProfile(params: {
   address: string;
   phone: string;
   defaultTaxInclusive: boolean;
-  seedStarterData: boolean;
 }): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required');
@@ -141,56 +140,9 @@ export async function createStoreProfile(params: {
 
     await updateUserPreferences({ activeStoreId: storeId });
 
-    // Second batch after membership exists for subcollection Master Gate
-    const seedBatch = writeBatch(db);
-    if (params.seedStarterData) {
-      for (const p of vertical.sampleProducts) {
-        const pid = makeSafeId('prod');
-        seedBatch.set(doc(db, 'stores', storeId, 'products', pid), {
-          storeId,
-          sku: clampStr(p.sku, 48),
-          barcode: clampStr(p.barcode, 64),
-          name: clampStr(p.name, 140),
-          category: clampStr(p.category, 64),
-          unit: clampStr(p.unit, 20),
-          purchasePrice: clampNum(p.purchasePrice),
-          sellingPrice: clampNum(p.sellingPrice),
-          mrp: clampNum(p.mrp),
-          gstRate: clampNum(p.gstRate),
-          hsnCode: clampStr(p.hsnCode, 16),
-          stockQty: clampNum(p.stockQty),
-          minStockLevel: clampNum(p.minStockLevel),
-          batchNo: clampStr(p.batchNo, 48),
-          expiryDate: clampStr(p.expiryDate, 24),
-          brandOrSalt: clampStr(p.brandOrSalt, 120),
-          variantSpec: clampStr(p.variantSpec, 120),
-          updatedBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      for (const c of vertical.sampleCustomers) {
-        const cid = makeSafeId('cust');
-        seedBatch.set(doc(db, 'stores', storeId, 'customers', cid), {
-          storeId,
-          name: clampStr(c.name, 120),
-          phone: clampStr(c.phone, 24),
-          email: clampStr(c.email, 160),
-          gstin: clampStr(c.gstin, 15),
-          ledgerType: c.ledgerType,
-          creditLimit: clampNum(c.creditLimit),
-          outstandingBalance: Number(c.outstandingBalance) || 0,
-          address: clampStr(c.address, 240),
-          notes: clampStr(c.notes, 300),
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-
+    // Audit log after membership exists for subcollection Master Gate
     const logId = makeSafeId('log');
-    seedBatch.set(doc(db, 'stores', storeId, 'auditLogs', logId), {
+    await setDoc(doc(db, 'stores', storeId, 'auditLogs', logId), {
       storeId,
       actorUid: user.uid,
       actorName: clampStr(user.displayName || 'Store Owner', 100),
@@ -202,7 +154,6 @@ export async function createStoreProfile(params: {
       createdAt: serverTimestamp(),
     });
 
-    await seedBatch.commit();
     return storeId;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}`);

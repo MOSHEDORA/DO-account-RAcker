@@ -408,7 +408,6 @@ function MainWorkspace() {
     address: string;
     phone: string;
     defaultTaxInclusive: boolean;
-    seedStarterData: boolean;
   }) => {
     const newId = await createStoreProfile(params);
     preferredActiveStoreRef.current = newId;

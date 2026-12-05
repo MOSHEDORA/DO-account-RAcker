@@ -37,7 +37,6 @@ type TranslationKeys = {
   storeName: string;
   gstinLabel: string;
   createStoreBtn: string;
-  seedSampleData: string;
   totalRevenue: string;
   gstCollected: string;
   lowStockAlerts: string;
@@ -81,7 +80,6 @@ const DICTIONARY: Record<LanguageCode, TranslationKeys> = {
     storeName: 'Business / Store Name',
     gstinLabel: 'GSTIN / Tax ID (Optional)',
     createStoreBtn: 'Launch Tailored Workspace',
-    seedSampleData: 'Pre-load vertical starter catalog & ledgers',
     totalRevenue: 'Net Sales Revenue',
     gstCollected: 'Output GST Liability',
     lowStockAlerts: 'Low-Stock Alerts',
@@ -123,7 +121,6 @@ const DICTIONARY: Record<LanguageCode, TranslationKeys> = {
     storeName: 'दुकान / व्यवसाय का नाम',
     gstinLabel: 'GSTIN नंबर (वैकल्पिक)',
     createStoreBtn: 'कार्यक्षेत्र शुरू करें',
-    seedSampleData: 'प्रारंभिक स्टॉक और ग्राहक डेटा लोड करें',
     totalRevenue: 'कुल बिक्री राजस्व',
     gstCollected: 'कुल जीएसटी कर',
     lowStockAlerts: 'कम स्टॉक चेतावनी',
@@ -165,7 +162,6 @@ const DICTIONARY: Record<LanguageCode, TranslationKeys> = {
     storeName: 'Nombre del Comercio',
     gstinLabel: 'ID Fiscal / GSTIN (Opcional)',
     createStoreBtn: 'Iniciar Espacio de Trabajo',
-    seedSampleData: 'Cargar catálogo inicial del sector',
     totalRevenue: 'Ingresos Netos',
     gstCollected: 'Impuesto GST',
     lowStockAlerts: 'Alertas de Stock Bajo',
@@ -207,7 +203,6 @@ const DICTIONARY: Record<LanguageCode, TranslationKeys> = {
     storeName: 'கடை / நிறுவனத்தின் பெயர்',
     gstinLabel: 'GSTIN எண் (விருப்பம்)',
     createStoreBtn: 'பணியிடத்தைத் தொடங்குக',
-    seedSampleData: 'மாதிரி பொருட்கள் மற்றும் கணக்குகளை ஏற்றவும்',
     totalRevenue: 'மொத்த விற்பனை வருவாய்',
     gstCollected: 'வசூலிக்கப்பட்ட GST',
     lowStockAlerts: 'குறைந்த சரக்கு எச்சரிக்கை',
@@ -249,7 +244,6 @@ const DICTIONARY: Record<LanguageCode, TranslationKeys> = {
     storeName: 'اسم المتجر / الشركة',
     gstinLabel: 'الرقم الضريبي GSTIN (اختياري)',
     createStoreBtn: 'إطلاق مساحة العمل',
-    seedSampleData: 'تحميل بيانات تجريبية للنشاط',
     totalRevenue: 'إجمالي المبيعات',
     gstCollected: 'ضريبة المخرجات GST',
     lowStockAlerts: 'تنبيهات نقص المخزون',

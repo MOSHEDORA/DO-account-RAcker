@@ -197,7 +197,6 @@ interface OnboardingProps {
     address: string;
     phone: string;
     defaultTaxInclusive: boolean;
-    seedStarterData: boolean;
   }) => Promise<void>;
   onJoinStore: (storeId: string) => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -228,7 +227,6 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [defaultTaxInclusive, setDefaultTaxInclusive] = useState(false);
-  const [seedStarterData, setSeedStarterData] = useState(true);
   const [joinStoreId, setJoinStoreId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -251,7 +249,6 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
         address: address.trim(),
         phone: phone.trim(),
         defaultTaxInclusive,
-        seedStarterData,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create store profile');
@@ -456,15 +453,6 @@ export const StoreOnboarding: React.FC<OnboardingProps> = ({
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-slate-100">
               <div className="space-y-2">
-                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={seedStarterData}
-                    onChange={(e) => setSeedStarterData(e.target.checked)}
-                    className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-                  />
-                  <span>{t.seedSampleData} ({VERTICAL_CONFIGS[businessType].shortLabel})</span>
-                </label>
                 <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
